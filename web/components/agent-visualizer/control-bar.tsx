@@ -303,16 +303,15 @@ function ReviewControlBar({
           </button>
         )}
 
-        {/* Restart */}
-        {isReviewing && (
-          <button
-            onClick={onRestart}
-            className="text-sm transition-all shrink-0 hover:scale-110"
-            style={{ color: COLORS.textDim }}
-          >
-            ⟲
-          </button>
-        )}
+        {/* Restart — clears completed history, keeps active agents */}
+        <button
+          onClick={onRestart}
+          title="Clear history (keep active agents)"
+          className="text-sm transition-all shrink-0 hover:scale-110"
+          style={{ color: COLORS.textDim }}
+        >
+          ⟲
+        </button>
       </div>
     </div>
   )

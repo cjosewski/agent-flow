@@ -258,6 +258,23 @@ export function AgentVisualizer() {
     }
   }, [bridge])
 
+  // Auto-close tabs for ended sessions. A closed session reappears if it resumes.
+  // The selected session's tab is kept when no live session remains to switch to.
+  const { sessions, selectedSessionId, removeSession, selectSession } = bridge
+  useEffect(() => {
+    const ended = sessions.filter(s => s.status === 'completed')
+    if (ended.length === 0) return
+    const live = sessions.filter(s => s.status !== 'completed')
+    for (const s of ended) {
+      if (s.id === selectedSessionId && live.length === 0) continue
+      removeSession(s.id)
+      sessionCacheRef.current.delete(s.id)
+    }
+    if (live.length > 0 && ended.some(s => s.id === selectedSessionId)) {
+      selectSession(live[live.length - 1].id)
+    }
+  }, [sessions, selectedSessionId, removeSession, selectSession])
+
   const openFile = useCallback((filePath: string, line?: number) => {
     bridge.bridgeOpenFile(filePath, line)
   }, [bridge])
