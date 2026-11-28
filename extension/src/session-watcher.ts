@@ -2,7 +2,7 @@ import * as vscode from 'vscode'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
-import { AgentEvent, SessionInfo, WatchedSession } from './protocol'
+import { AgentEvent, SessionInfo, WatchedSession, emitSubagentSpawn } from './protocol'
 import {
   INACTIVITY_TIMEOUT_MS, SCAN_INTERVAL_MS, ACTIVE_SESSION_AGE_S, POLL_FALLBACK_MS,
   SESSION_ID_DISPLAY, SYSTEM_PROMPT_BASE_TOKENS, ORCHESTRATOR_NAME,
@@ -51,6 +51,10 @@ export class SessionWatcher implements AgentSessionWatcher {
   private containedProjectCache = new Map<string, boolean>()
   private scanInterval: NodeJS.Timeout | null = null
 
+  /** Subagents running per session: name → parent and how many running
+   *  subagents share that name. agent_spawn adds one, agent_complete removes
+   *  one. Replay re-sends only these. */
+  private readonly liveSubagents = new Map<string, Map<string, { parent: string; count: number }>>()
   private readonly _onEvent = new vscode.EventEmitter<AgentEvent>()
   private readonly _onSessionDetected = new vscode.EventEmitter<string>()
   private readonly _onSessionLifecycle = new vscode.EventEmitter<SessionLifecycleEvent>()
@@ -62,6 +66,7 @@ export class SessionWatcher implements AgentSessionWatcher {
     fireSessionLifecycle: (event) => this._onSessionLifecycle.fire(event),
     emitContextUpdate: (agentName, session, sessionId) => this.emitContextUpdate(agentName, session, sessionId),
     scanSubagents: (sessionId) => scanSubagentsDir(this.selfDelegate, this.parser, sessionId),
+    isSubagentLive: (sessionId, name) => this.liveSubagents.get(sessionId)?.has(name) ?? false,
   })
 
   /** Delegate for subagent/permission modules to call back into this watcher */
@@ -119,13 +124,12 @@ export class SessionWatcher implements AgentSessionWatcher {
         },
       }, sessionId)
 
-      for (const [, sub] of session.subagentWatchers) {
-        if (session.spawnedSubagents.has(sub.agentName)) {
-          const model = session.modelDetectedAgents.get(sub.agentName)
-          this.emit({ time: 0, type: 'subagent_dispatch', payload: { parent: ORCHESTRATOR_NAME, child: sub.agentName, task: sub.agentName } }, sessionId)
-          this.emit({ time: 0, type: 'agent_spawn', payload: { name: sub.agentName, parent: ORCHESTRATOR_NAME, task: sub.agentName, ...(model ? { model } : {}) } }, sessionId)
-        }
-        sub.spawnEmitted = false
+      // Only subagents still running: finished ones would come back as live
+      // nodes that never complete. Sent without counting them again.
+      for (const [name, { parent }] of [...(this.liveSubagents.get(sessionId) ?? [])]) {
+        const model = session.modelDetectedAgents.get(name)
+        this.fire({ time: 0, type: 'subagent_dispatch', payload: { parent, child: name, task: name } }, sessionId)
+        this.fire({ time: 0, type: 'agent_spawn', payload: { name, parent, task: name, ...(model ? { model } : {}) } }, sessionId)
       }
 
       for (const [agent, model] of session.modelDetectedAgents) {
@@ -442,6 +446,21 @@ export class SessionWatcher implements AgentSessionWatcher {
     }, sessionId)
     session.sessionDetected = true
 
+    // Show the Agent/Task subagents the transcript says are still running,
+    // including ones between tool calls (their own file shows nothing pending).
+    // A background one whose transcript has gone quiet was lost (e.g. a session
+    // restart dropped its work and no finish was recorded): it gets a node only
+    // if it writes again (lazy spawn in readSubagentNewLines).
+    const subagentsDir = path.join(path.dirname(filePath), sessionId, 'subagents')
+    for (const { name, taskId } of this.parser.takeRunningSubagents(sessionId)) {
+      if (taskId && this.isQuietTranscript(path.join(subagentsDir, `agent-${taskId}.jsonl`))) {
+        log.info(`Not showing "${name}": no finish recorded, but its transcript has been quiet`)
+        continue
+      }
+      session.spawnedSubagents.add(name)
+      emitSubagentSpawn(this.selfDelegate, ORCHESTRATOR_NAME, name, name, sessionId)
+    }
+
     // Emit initial context breakdown from prescan so the webview shows accumulated tokens
     this.emitContextUpdate(ORCHESTRATOR_NAME, session, sessionId)
 
@@ -481,6 +500,15 @@ export class SessionWatcher implements AgentSessionWatcher {
 
     // Start inactivity timer so the session completes if no new content arrives
     this.resetInactivityTimer(sessionId)
+  }
+
+  /** A subagent transcript that exists and has not been written to recently. */
+  private isQuietTranscript(filePath: string): boolean {
+    try {
+      return (Date.now() - fs.statSync(filePath).mtimeMs) / 1000 > ACTIVE_SESSION_AGE_S
+    } catch {
+      return false // no transcript yet: just launched
+    }
   }
 
   private readNewLines(sessionId: string): void {
@@ -585,7 +613,34 @@ export class SessionWatcher implements AgentSessionWatcher {
   }
 
   private emit(event: AgentEvent, sessionId?: string): void {
+    if (sessionId) this.trackLiveSubagent(event, sessionId)
+    this.fire(event, sessionId)
+  }
+
+  /** Send an event without updating the running-subagent bookkeeping. */
+  private fire(event: AgentEvent, sessionId?: string): void {
     this._onEvent.fire(sessionId ? { ...event, sessionId } : event)
+  }
+
+  private trackLiveSubagent(event: AgentEvent, sessionId: string): void {
+    if (event.type !== 'agent_spawn' && event.type !== 'agent_complete') return
+    const name = event.payload?.name
+    if (typeof name !== 'string' || !name || name === ORCHESTRATOR_NAME || event.payload?.isMain) return
+    let live = this.liveSubagents.get(sessionId)
+    if (event.type === 'agent_spawn') {
+      if (!live) { live = new Map(); this.liveSubagents.set(sessionId, live) }
+      const parent = event.payload?.parent
+      const entry = live.get(name)
+      live.set(name, {
+        parent: typeof parent === 'string' && parent ? parent : ORCHESTRATOR_NAME,
+        count: (entry?.count ?? 0) + 1,
+      })
+    } else {
+      const entry = live?.get(name)
+      if (!entry) return
+      if (entry.count > 1) entry.count--
+      else live!.delete(name)
+    }
   }
 
   dispose(): void {
@@ -608,6 +663,7 @@ export class SessionWatcher implements AgentSessionWatcher {
       this.parser.clearSessionState(session.pendingToolCalls.keys(), session.sessionId)
     }
     this.sessions.clear()
+    this.liveSubagents.clear()
     if (this.scanInterval) {
       clearInterval(this.scanInterval)
       this.scanInterval = null

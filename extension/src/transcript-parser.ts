@@ -39,6 +39,9 @@ export interface TranscriptParserDelegate {
    *  Used when a Workflow tool_result arrives, so nested files written after
    *  the last scan are picked up before their nodes are completed. */
   scanSubagents?(sessionId: string): void
+  /** Whether a subagent with this name is on screen now. When provided, a new
+   *  Agent/Task launch reusing a finished subagent's name gets its own node. */
+  isSubagentLive?(sessionId: string, name: string): boolean
 }
 
 /** Type guard: check if a value is a non-null object */
@@ -86,19 +89,24 @@ function isRealModelId(model: unknown): model is string {
 
 /** What the parent transcript records about an Agent/Task launch in the
  *  entry-level `toolUseResult` field of the user entry carrying its tool_result. */
-function parseAgentToolUseResult(toolUseResult: unknown): { isAsync: boolean; model?: string } {
+function parseAgentToolUseResult(toolUseResult: unknown): { isAsync: boolean; model?: string; agentId?: string } {
   if (!isRecord(toolUseResult)) return { isAsync: false }
   return {
     isAsync: toolUseResult.status === 'async_launched' || toolUseResult.isAsync === true,
     model: isRealModelId(toolUseResult.resolvedModel) ? toolUseResult.resolvedModel : undefined,
+    // Later notifications and TaskOutput calls name the task by this id
+    agentId: typeof toolUseResult.agentId === 'string' && toolUseResult.agentId ? toolUseResult.agentId : undefined,
   }
 }
 
 /** A background Workflow launch, from the `toolUseResult` of its tool_result.
  *  The run's subagents write under `subagents/workflows/<runId>/`. */
-function parseWorkflowLaunch(toolUseResult: unknown): { runId?: string } | null {
+function parseWorkflowLaunch(toolUseResult: unknown): { runId?: string; taskId?: string } | null {
   if (!isRecord(toolUseResult) || toolUseResult.status !== 'async_launched') return null
-  return { runId: typeof toolUseResult.runId === 'string' && toolUseResult.runId ? toolUseResult.runId : undefined }
+  return {
+    runId: typeof toolUseResult.runId === 'string' && toolUseResult.runId ? toolUseResult.runId : undefined,
+    taskId: typeof toolUseResult.taskId === 'string' && toolUseResult.taskId ? toolUseResult.taskId : undefined,
+  }
 }
 
 const TASK_NOTIFICATION_PREFIX = '<task-notification'
@@ -116,16 +124,99 @@ function xmlTag(text: string, tag: string): string | undefined {
   return match[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim()
 }
 
+/** The `<task-notification>` text a raw transcript entry carries, or ''.
+ *  Older Claude Code writes it as a user message; newer versions as a
+ *  queue-operation enqueue and a queued_command attachment (often both). */
+function taskNotificationText(raw: Record<string, unknown>): string {
+  if (raw.type === 'queue-operation' && raw.operation === 'enqueue' && typeof raw.content === 'string') {
+    return raw.content.trim()
+  }
+  if (raw.type === 'attachment' && isRecord(raw.attachment) && raw.attachment.type === 'queued_command'
+      && typeof raw.attachment.prompt === 'string') {
+    return raw.attachment.prompt.trim()
+  }
+  if (raw.type === 'user' && isRecord(raw.message)) {
+    return userContentText((raw.message as TranscriptEntry['message']).content)
+  }
+  return ''
+}
+
+/** A `<task-notification>`: a background task stopped. */
+export interface TaskNotification {
+  /** The launching tool_use. Absent from some notices (a finish after an
+   *  interim notice, a session-resume orphan notice); a SendMessage resume's
+   *  finish carries the SendMessage call's id instead. */
+  toolUseId?: string
+  /** The task's id: an Agent launch's `agentId`, a Workflow launch's `taskId`.
+   *  A batch notice about a previous session lists several. */
+  taskIds: string[]
+  status: string
+  summary: string
+  /** The agent stopped but its own background work is still running: it will
+   *  resume, and the same task-id notifies again when it really finishes. */
+  interim: boolean
+}
+
 /** Parse a `<task-notification>` block (sent when a background task stops). */
-export function parseTaskNotification(text: string): { toolUseId: string; status: string; summary: string } | null {
+export function parseTaskNotification(text: string): TaskNotification | null {
   if (!text.startsWith(TASK_NOTIFICATION_PREFIX)) return null
   const toolUseId = xmlTag(text, 'tool-use-id')
-  if (!toolUseId) return null
+  const taskIds = [...text.matchAll(/<task-id>([\s\S]*?)<\/task-id>/g)].map(m => m[1].trim()).filter(Boolean)
+  if (!toolUseId && taskIds.length === 0) return null
+  const summaryTag = xmlTag(text, 'summary') || ''
   return {
-    toolUseId,
+    ...(toolUseId ? { toolUseId } : {}),
+    taskIds,
     status: xmlTag(text, 'status') || 'completed',
-    summary: xmlTag(text, 'result') || xmlTag(text, 'summary') || '',
+    summary: xmlTag(text, 'result') || summaryTag,
+    interim: /is waiting on its own background work/i.test(summaryTag) || /may be interim/i.test(xmlTag(text, 'note') || ''),
   }
+}
+
+/** The agent a SendMessage result says it resumed (it had finished), or undefined.
+ *  A message to an agent that is still running resumes nothing. */
+function resumedAgentId(toolUseResult: unknown): string | undefined {
+  if (!isRecord(toolUseResult)) return undefined
+  const id = toolUseResult.resumedAgentId ?? toolUseResult.revivedAgentId
+  return typeof id === 'string' && id ? id : undefined
+}
+
+/** Identity of a notice. Claude Code writes each one up to three times (queue
+ *  entry, attachment, user message), and a copy can land after a SendMessage
+ *  resumed the agent; a later real finish differs in its <usage>. */
+function taskNotificationKey(text: string, n: TaskNotification): string {
+  return JSON.stringify([n.toolUseId ?? '', n.taskIds, n.status, xmlTag(text, 'summary') ?? '', xmlTag(text, 'usage') ?? ''])
+}
+
+/** When a raw transcript entry was written (ms), or NaN if it has no timestamp. */
+function entryTime(raw: Record<string, unknown>): number {
+  return typeof raw.timestamp === 'string' ? Date.parse(raw.timestamp) : NaN
+}
+
+/** Whether output written at `outputAt` came after an event at `eventAt`.
+ *  Unknown times count as after, as before timestamps were compared. */
+export function writtenAfter(outputAt: number, eventAt: number | undefined): boolean {
+  return !(eventAt !== undefined && Number.isFinite(eventAt) && Number.isFinite(outputAt) && outputAt <= eventAt)
+}
+
+/** Whether a TaskStop call stopped its task ("No task found" stops nothing). */
+function taskStopSucceeded(content: unknown, toolUseResult: unknown): boolean {
+  const message = isRecord(toolUseResult) && typeof toolUseResult.message === 'string' ? toolUseResult.message
+    : typeof content === 'string' ? content
+    : Array.isArray(content) ? content.map(b => (isRecord(b) && typeof b.text === 'string' ? b.text : '')).join('\n') : ''
+  return message.includes('Successfully stopped task:')
+}
+
+/** Statuses a TaskOutput result reports for a task that has stopped. */
+const FINAL_TASK_STATUSES = new Set(['completed', 'failed', 'killed', 'stopped', 'cancelled'])
+
+/** A TaskOutput tool_result that reports its task stopped: the task's final status, or null. */
+function finishedTaskOutputStatus(content: unknown): string | null {
+  const text = typeof content === 'string' ? content
+    : Array.isArray(content) ? content.map(b => (isRecord(b) && typeof b.text === 'string' ? b.text : '')).join('\n') : ''
+  if (xmlTag(text, 'retrieval_status') !== 'success') return null
+  const status = xmlTag(text, 'status')
+  return status && FINAL_TASK_STATUSES.has(status) ? status : null
 }
 
 export class TranscriptParser {
@@ -140,11 +231,39 @@ export class TranscriptParser {
   private subagentChildNames = new Map<string, string>()
   /** Background Agent/Task launches waiting for their <task-notification>, keyed by tool_use ID.
    *  Their tool_result only confirms the launch; the real finish arrives later. */
-  private backgroundSubagents = new Map<string, { childName: string; parent: string; sessionId?: string }>()
+  private backgroundSubagents = new Map<string, {
+    childName: string; parent: string; sessionId?: string; taskId?: string
+    /** Stopped "waiting on its own background work": its node is closed, but
+     *  it may carry on (shown again) and its real finish is still to come. */
+    interim?: boolean
+    /** When that notice was written (ms): only output after it shows it again. */
+    interimAt?: number
+  }>()
   /** Background Workflow runs waiting for their <task-notification>, keyed by tool_use ID. */
-  private backgroundWorkflows = new Map<string, { parent: string; runId?: string }>()
+  private backgroundWorkflows = new Map<string, { parent: string; runId?: string; taskId?: string }>()
+  /** TaskOutput calls awaiting their result: tool_use ID → the task ID they read. */
+  private taskOutputCalls = new Map<string, string>()
+  /** TaskStop calls awaiting their result: tool_use ID → the task ID they stop. */
+  private taskStopCalls = new Map<string, string>()
+  /** Notices already handled, by session, so their other copies are ignored. */
+  private handledNotices = new Map<string, Set<string>>()
+  /** Background subagents by agentId, so a SendMessage that resumes one after
+   *  it finished can show it again. */
+  private knownAgents = new Map<string, { name: string; parent: string; sessionId?: string }>()
+  /** Subagents a prescan found still running (launched, not finished), by
+   *  session ID, with the task ID that names a background one's transcript. */
+  private runningAtAttach = new Map<string, Array<{ name: string; taskId?: string }>>()
 
   constructor(private delegate: TranscriptParserDelegate) {}
+
+  /** The Agent/Task subagents the last prescan of this session found still
+   *  running, one entry per launch. A background launch carries its task ID
+   *  (its transcript is `subagents/agent-<taskId>.jsonl`). Returned once. */
+  takeRunningSubagents(sessionId: string): Array<{ name: string; taskId?: string }> {
+    const running = this.runningAtAttach.get(sessionId) ?? []
+    this.runningAtAttach.delete(sessionId)
+    return running
+  }
 
   /** Clean up state associated with a completed session to prevent unbounded Map growth.
    *  Pass the session's pending tool_use_ids so we can remove orphaned entries. */
@@ -152,8 +271,15 @@ export class TranscriptParser {
     for (const toolUseId of pendingToolUseIds) {
       this.inlineSubagentState.delete(toolUseId)
       this.subagentChildNames.delete(toolUseId)
+      this.taskOutputCalls.delete(toolUseId)
+      this.taskStopCalls.delete(toolUseId)
     }
     if (sessionId) {
+      this.runningAtAttach.delete(sessionId)
+      this.handledNotices.delete(sessionId)
+      for (const [agentId, known] of this.knownAgents) {
+        if (known.sessionId === sessionId) this.knownAgents.delete(agentId)
+      }
       for (const [toolUseId, bg] of this.backgroundSubagents) {
         if (bg.sessionId !== sessionId) continue
         this.backgroundSubagents.delete(toolUseId)
@@ -185,6 +311,15 @@ export class TranscriptParser {
       return
     }
 
+    // A background task finished. Only Agent/Task and Workflow launches we're
+    // tracking are acted on; background Bash and other tasks send the same
+    // block. A user-message copy is still filtered below as system-injected.
+    const noticeText = taskNotificationText(parsed)
+    const notification = parseTaskNotification(noticeText)
+    if (notification && this.firstCopyOfNotice(noticeText, notification, sessionId)) {
+      this.handleTaskNotification(notification, sessionId, entryTime(parsed))
+    }
+
     // Only process actual conversation entries (user/assistant turns)
     if (parsed.type !== 'user' && parsed.type !== 'assistant') {
       return
@@ -199,14 +334,6 @@ export class TranscriptParser {
       type: parsed.type as string,
       uuid: parsed.uuid as string | undefined,
       message: msg,
-    }
-
-    // A background task finished. Only Agent/Task launches we're tracking are
-    // acted on; background Bash and other tasks send the same block. The text
-    // itself is still filtered below as system-injected content.
-    if (entry.type === 'user') {
-      const notification = parseTaskNotification(userContentText(msg.content))
-      if (notification) { this.handleTaskNotification(notification, sessionId) }
     }
 
     // Try to set session label from first user message (for live events after session start)
@@ -268,7 +395,7 @@ export class TranscriptParser {
         ctxSeen.add(toolBlock.id)
         this.handleToolUse(toolBlock, agentName, ctxPending, sessionId)
       } else if (block.type === 'tool_result') {
-        this.handleToolResult(block as ToolResultBlock, agentName, ctxPending, sessionId, parsed.toolUseResult)
+        this.handleToolResult(block as ToolResultBlock, agentName, ctxPending, sessionId, parsed.toolUseResult, entryTime(parsed))
       } else if (block.type === 'text' && 'text' in block) {
         this.handleTextBlock(block, emitRole, entry.uuid, agentName, seenMsgs, session, sessionId)
       } else if (block.type === 'thinking' && 'thinking' in block) {
@@ -362,12 +489,23 @@ export class TranscriptParser {
     if (toolName === 'Task' || toolName === 'Agent') {
       const childName = resolveSubagentChildName(block.input)
       this.subagentChildNames.set(block.id, childName)
-      // Only emit spawn once per subagent name (file watcher may have already spawned it)
+      // Only emit spawn once per running subagent (the file watcher may have
+      // already spawned it). A finished subagent's name may be reused, and
+      // two launches running at once under one name each count.
       const session = sessionId ? this.delegate.getSession(sessionId) : undefined
-      if (!session?.spawnedSubagents.has(childName)) {
+      const live = sessionId && this.delegate.isSubagentLive ? this.delegate.isSubagentLive(sessionId, childName) : undefined
+      const concurrent = live === true && this.hasOtherUnfinishedLaunch(childName, block.id, ctxPending, sessionId)
+      if (!session?.spawnedSubagents.has(childName) || live === false || concurrent) {
         session?.spawnedSubagents.add(childName)
         emitSubagentSpawn(this.delegate, agentName, childName, args, sessionId)
       }
+    }
+
+    // Waiting on a background task's output (its result may report the task
+    // finished), or stopping one
+    if (typeof block.input.task_id === 'string' && block.input.task_id) {
+      if (toolName === 'TaskOutput') this.taskOutputCalls.set(block.id, block.input.task_id)
+      if (toolName === 'TaskStop') this.taskStopCalls.set(block.id, block.input.task_id)
     }
 
     this.delegate.emit({
@@ -390,6 +528,8 @@ export class TranscriptParser {
     ctxPending: Map<string, PendingToolCall>,
     sessionId?: string,
     toolUseResult?: unknown,
+    /** When the entry carrying this result was written (ms), NaN if unknown */
+    at = NaN,
   ): void {
     const pending = ctxPending.get(block.tool_use_id)
     // Skip orphaned tool_results (their tool_use was deduped during catch-up)
@@ -423,7 +563,8 @@ export class TranscriptParser {
       if (launch.isAsync) {
         // Background launch: the subagent keeps running. It finishes when its
         // <task-notification> arrives (see handleTaskNotification).
-        this.backgroundSubagents.set(block.tool_use_id, { childName, parent: agentName, sessionId })
+        this.backgroundSubagents.set(block.tool_use_id, { childName, parent: agentName, sessionId, taskId: launch.agentId })
+        if (launch.agentId) this.knownAgents.set(launch.agentId, { name: childName, parent: agentName, sessionId })
       } else {
         // Clean up inline subagent tracking state
         this.subagentChildNames.delete(block.tool_use_id)
@@ -439,9 +580,40 @@ export class TranscriptParser {
     if (toolName === 'Workflow') {
       const launch = parseWorkflowLaunch(toolUseResult)
       if (launch) {
-        this.backgroundWorkflows.set(block.tool_use_id, { parent: agentName, runId: launch.runId })
+        this.backgroundWorkflows.set(block.tool_use_id, { parent: agentName, runId: launch.runId, taskId: launch.taskId })
       } else {
-        this.completeWorkflowSubagents(agentName, sessionId)
+        this.completeWorkflowSubagents(agentName, sessionId, undefined, at)
+      }
+    }
+
+    // SendMessage that resumed a finished background subagent: it runs again
+    // until its next finish, which carries its agentId as the task-id
+    if (toolName === 'SendMessage') {
+      const agentId = resumedAgentId(toolUseResult)
+      const known = agentId ? this.knownAgents.get(agentId) : undefined
+      if (agentId && known && !this.isBackgroundRunning(agentId, sessionId)) {
+        this.dropInterimEntries(agentId, sessionId)
+        this.backgroundSubagents.set(block.tool_use_id, { childName: known.name, parent: known.parent, sessionId, taskId: agentId })
+        emitSubagentSpawn(this.delegate, known.parent, known.name, known.name, sessionId)
+      }
+    }
+
+    // TaskStop that stopped a background task
+    if (toolName === 'TaskStop') {
+      const taskId = this.taskStopCalls.get(block.tool_use_id)
+      this.taskStopCalls.delete(block.tool_use_id)
+      if (taskId && taskStopSucceeded(block.content, toolUseResult)) {
+        this.handleTaskNotification({ taskIds: [taskId], status: 'stopped', summary: '', interim: false }, sessionId, at)
+      }
+    }
+
+    // TaskOutput that reports its background task stopped
+    if (toolName === 'TaskOutput') {
+      const taskId = this.taskOutputCalls.get(block.tool_use_id)
+      this.taskOutputCalls.delete(block.tool_use_id)
+      const status = taskId ? finishedTaskOutputStatus(block.content) : null
+      if (taskId && status) {
+        this.handleTaskNotification({ taskIds: [taskId], status, summary: '', interim: false }, sessionId, at)
       }
     }
 
@@ -496,25 +668,103 @@ export class TranscriptParser {
     }, sessionId)
   }
 
-  private handleTaskNotification(
-    notification: { toolUseId: string; status: string; summary: string },
-    sessionId?: string,
-  ): void {
-    const wf = this.backgroundWorkflows.get(notification.toolUseId)
-    if (wf) {
-      this.backgroundWorkflows.delete(notification.toolUseId)
-      this.completeWorkflowSubagents(wf.parent, sessionId, wf.runId)
-      return
+  private handleTaskNotification(notification: TaskNotification, sessionId?: string, at = NaN): void {
+    const taskIds = new Set(notification.taskIds)
+    // A launch is named by its tool_use ID or by its task ID (a finish after an
+    // interim notice, a resume orphan notice, a SendMessage resume, TaskOutput)
+    const matches = (toolUseId: string, taskId?: string) =>
+      toolUseId === notification.toolUseId || (taskId !== undefined && taskIds.has(taskId))
+
+    if (!notification.interim) {
+      for (const [toolUseId, wf] of [...this.backgroundWorkflows]) {
+        if (!matches(toolUseId, wf.taskId)) continue
+        this.backgroundWorkflows.delete(toolUseId)
+        this.completeWorkflowSubagents(wf.parent, sessionId, wf.runId, at)
+      }
     }
-    const bg = this.backgroundSubagents.get(notification.toolUseId)
-    if (!bg) return
-    this.backgroundSubagents.delete(notification.toolUseId)
-    this.subagentChildNames.delete(notification.toolUseId)
-    this.inlineSubagentState.delete(notification.toolUseId)
     const summary = notification.status === 'completed'
       ? notification.summary
       : `[${notification.status}] ${notification.summary}`.trim()
-    this.emitSubagentFinished(bg.childName, bg.parent, summary, sessionId)
+    for (const [toolUseId, bg] of [...this.backgroundSubagents]) {
+      if (!matches(toolUseId, bg.taskId)) continue
+      if (bg.sessionId && sessionId && bg.sessionId !== sessionId) continue
+      if (notification.interim) {
+        // "Waiting on its own background work": often it never carries on, so
+        // close its node now. If it does, its transcript shows it again
+        // (resumeInterimSubagent) and the same task-id notifies again.
+        if (!bg.interim) {
+          bg.interim = true
+          bg.interimAt = at
+          this.emitSubagentFinished(bg.childName, bg.parent, summary, sessionId)
+        }
+        continue
+      }
+      this.backgroundSubagents.delete(toolUseId)
+      this.subagentChildNames.delete(toolUseId)
+      this.inlineSubagentState.delete(toolUseId)
+      if (!bg.interim) this.emitSubagentFinished(bg.childName, bg.parent, summary, sessionId)
+    }
+  }
+
+  /** Whether this is the first copy of a notice seen in the session. */
+  private firstCopyOfNotice(text: string, notification: TaskNotification, sessionId?: string): boolean {
+    if (!sessionId) return true
+    let seen = this.handledNotices.get(sessionId)
+    if (!seen) { seen = new Set(); this.handledNotices.set(sessionId, seen) }
+    const key = taskNotificationKey(text, notification)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  }
+
+  /** Whether a background subagent with this agentId is running (its node open). */
+  private isBackgroundRunning(agentId: string, sessionId?: string): boolean {
+    return [...this.backgroundSubagents.values()].some(bg =>
+      bg.taskId === agentId && !bg.interim && (!bg.sessionId || !sessionId || bg.sessionId === sessionId))
+  }
+
+  /** Forget an agent's interim entries: it is being reopened under a new launch. */
+  private dropInterimEntries(agentId: string, sessionId?: string): void {
+    for (const [toolUseId, bg] of [...this.backgroundSubagents]) {
+      if (bg.taskId !== agentId || !bg.interim) continue
+      if (bg.sessionId && sessionId && bg.sessionId !== sessionId) continue
+      this.backgroundSubagents.delete(toolUseId)
+    }
+  }
+
+  /** A background subagent closed by an interim notice wrote new output: it
+   *  carried on, so show it again until its real finish. Returns whether it did. */
+  resumeInterimSubagent(agentId: string, sessionId: string, outputAt = NaN): boolean {
+    for (const bg of this.backgroundSubagents.values()) {
+      if (bg.taskId !== agentId || !bg.interim) continue
+      if (bg.sessionId && bg.sessionId !== sessionId) continue
+      // Output from before the notice, read late, is not carrying on
+      if (!writtenAfter(outputAt, bg.interimAt)) continue
+      bg.interim = false
+      emitSubagentSpawn(this.delegate, bg.parent, bg.childName, bg.childName, sessionId)
+      return true
+    }
+    return false
+  }
+
+  /** Whether another Agent/Task launch with this child name is still running:
+   *  a foreground one awaiting its tool_result, or a background one awaiting
+   *  its finish. */
+  private hasOtherUnfinishedLaunch(
+    childName: string,
+    toolUseId: string,
+    ctxPending: Map<string, PendingToolCall>,
+    sessionId?: string,
+  ): boolean {
+    for (const [id, pending] of ctxPending) {
+      if (id === toolUseId || (pending.name !== 'Agent' && pending.name !== 'Task')) continue
+      if (this.subagentChildNames.get(id) === childName) return true
+    }
+    for (const [id, bg] of this.backgroundSubagents) {
+      if (id === toolUseId || bg.childName !== childName) continue
+      if (!bg.sessionId || !sessionId || bg.sessionId === sessionId) return true
+    }
+    return false
   }
 
   /**
@@ -533,7 +783,7 @@ export class TranscriptParser {
    * With a `runId` (a background run whose notification arrived), only that
    * run's subagents are completed, busy or not: the run is over.
    */
-  private completeWorkflowSubagents(parentName: string, sessionId?: string, runId?: string): void {
+  private completeWorkflowSubagents(parentName: string, sessionId?: string, runId?: string, at = NaN): void {
     if (!sessionId) return
     // Pick up nested transcripts written since the last directory scan — the
     // flat fs.watch fallback (Linux/Node 18 hosts) can't see writes below
@@ -549,6 +799,7 @@ export class TranscriptParser {
       if (!state.spawnEmitted || state.completed) continue
       if (!runId && state.pendingToolCalls.size > 0) continue
       state.completed = true
+      state.completedAt = Number.isFinite(at) ? at : undefined
       this.delegate.emit({
         time: this.delegate.elapsed(sessionId),
         type: 'subagent_return',
@@ -618,22 +869,42 @@ export class TranscriptParser {
       // Reading beyond would add tool_use IDs to the dedup set that haven't
       // been accounted for in fileSize, causing readNewLines to silently skip them.
       const content = readFileChunk(filePath, 0, size)
+      // Agent/Task launches not finished yet (tool_use ID → child name): no
+      // tool_result, or a background launch with no <task-notification>.
+      const unfinishedLaunches = new Map<string, string>()
+      const launchedNames = new Set<string>()
+      const launchTaskIds = new Map<string, string>() // Agent tool_use ID → its agentId
+      const taskOutputCalls = new Map<string, string>() // TaskOutput tool_use ID → task ID
+      const taskStopCalls = new Map<string, string>() // TaskStop tool_use ID → task ID
+      // A background task stopped: drop it from what is still running at attach.
+      // After an interim notice it is not running either, but stays known so
+      // new output shows it again and its real finish closes it quietly.
+      const finish = (n: TaskNotification, at = NaN) => {
+        const taskIds = new Set(n.taskIds)
+        const hit = (toolUseId: string, taskId?: string) => toolUseId === n.toolUseId || (taskId !== undefined && taskIds.has(taskId))
+        for (const [id, bg] of [...this.backgroundSubagents]) {
+          if (!hit(id, bg.taskId)) continue
+          if (n.interim) { bg.interim = true; bg.interimAt = at }
+          else this.backgroundSubagents.delete(id)
+        }
+        if (!n.interim) {
+          for (const [id, wf] of [...this.backgroundWorkflows]) { if (hit(id, wf.taskId)) this.backgroundWorkflows.delete(id) }
+        }
+        for (const [id] of [...unfinishedLaunches]) { if (hit(id, launchTaskIds.get(id))) unfinishedLaunches.delete(id) }
+      }
       for (const line of content.split(/\r?\n/)) {
         if (!line.trim()) { continue }
         try {
-          const entry = JSON.parse(line.trim()) as TranscriptEntry & { toolUseResult?: unknown }
+          const raw = JSON.parse(line.trim()) as Record<string, unknown>
+          // Track background subagents still running at attach time, so the
+          // <task-notification> that arrives later can complete them.
+          const noticeText = taskNotificationText(raw)
+          const notification = parseTaskNotification(noticeText)
+          if (notification && this.firstCopyOfNotice(noticeText, notification, session.sessionId)) finish(notification, entryTime(raw))
+          const entry = raw as unknown as TranscriptEntry & { toolUseResult?: unknown }
           // Only user/assistant turns count: other entries, such as
           // `api-request-blob`, repeat earlier tool_use blocks and messages.
           if (entry.type !== 'user' && entry.type !== 'assistant') { continue }
-          // Track background subagents still running at attach time, so the
-          // <task-notification> that arrives later can complete them.
-          if (entry.type === 'user' && entry.message) {
-            const notification = parseTaskNotification(userContentText(entry.message.content))
-            if (notification) {
-              this.backgroundSubagents.delete(notification.toolUseId)
-              this.backgroundWorkflows.delete(notification.toolUseId)
-            }
-          }
           // Build dedup sets for tool_use blocks and messages + accumulate token counts
           const isUser = entry.message?.role === 'user' || entry.message?.role === 'human'
           if (entry.message && Array.isArray(entry.message.content)) {
@@ -641,12 +912,17 @@ export class TranscriptParser {
               if (block.type === 'tool_use' && (block as ToolUseBlock).id) {
                 const toolBlock = block as ToolUseBlock
                 session.seenToolUseIds.add(toolBlock.id)
-                // Track subagent names so startWatchingSubagentFile assigns correct names
-                // and handleToolResult can resolve the child name on completion
+                // Track subagent names so handleToolResult can resolve the child
+                // name on completion, and which launches are still running.
                 if (toolBlock.name === 'Agent' || toolBlock.name === 'Task') {
                   const childName = resolveSubagentChildName(toolBlock.input)
-                  session.spawnedSubagents.add(childName)
                   this.subagentChildNames.set(toolBlock.id, childName)
+                  unfinishedLaunches.set(toolBlock.id, childName)
+                  launchedNames.add(childName)
+                }
+                if (typeof toolBlock.input.task_id === 'string' && toolBlock.input.task_id) {
+                  if (toolBlock.name === 'TaskOutput') taskOutputCalls.set(toolBlock.id, toolBlock.input.task_id)
+                  if (toolBlock.name === 'TaskStop') taskStopCalls.set(toolBlock.id, toolBlock.input.task_id)
                 }
                 // Track pending tool calls so handleToolResult works after reconnect
                 const args = summarizeInput(toolBlock.name, toolBlock.input)
@@ -656,12 +932,42 @@ export class TranscriptParser {
               } else if (block.type === 'tool_result') {
                 const resultBlock = block as ToolResultBlock
                 const childName = resultBlock.tool_use_id ? this.subagentChildNames.get(resultBlock.tool_use_id) : undefined
-                if (childName && parseAgentToolUseResult(entry.toolUseResult).isAsync) {
-                  this.backgroundSubagents.set(resultBlock.tool_use_id, { childName, parent: ORCHESTRATOR_NAME, sessionId: session.sessionId })
+                const agentLaunch = parseAgentToolUseResult(entry.toolUseResult)
+                if (childName && agentLaunch.isAsync) {
+                  this.backgroundSubagents.set(resultBlock.tool_use_id, { childName, parent: ORCHESTRATOR_NAME, sessionId: session.sessionId, taskId: agentLaunch.agentId })
+                  if (agentLaunch.agentId) {
+                    launchTaskIds.set(resultBlock.tool_use_id, agentLaunch.agentId)
+                    this.knownAgents.set(agentLaunch.agentId, { name: childName, parent: ORCHESTRATOR_NAME, sessionId: session.sessionId })
+                  }
+                } else if (childName) {
+                  unfinishedLaunches.delete(resultBlock.tool_use_id)
                 }
                 if (resultBlock.tool_use_id && session.pendingToolCalls.get(resultBlock.tool_use_id)?.name === 'Workflow') {
                   const launch = parseWorkflowLaunch(entry.toolUseResult)
-                  if (launch) { this.backgroundWorkflows.set(resultBlock.tool_use_id, { parent: ORCHESTRATOR_NAME, runId: launch.runId }) }
+                  if (launch) { this.backgroundWorkflows.set(resultBlock.tool_use_id, { parent: ORCHESTRATOR_NAME, runId: launch.runId, taskId: launch.taskId }) }
+                }
+                // A SendMessage that resumed a finished subagent reopens it
+                if (resultBlock.tool_use_id && session.pendingToolCalls.get(resultBlock.tool_use_id)?.name === 'SendMessage') {
+                  const agentId = resumedAgentId(entry.toolUseResult)
+                  const known = agentId ? this.knownAgents.get(agentId) : undefined
+                  const stillRunning = [...unfinishedLaunches.keys()].some(id => launchTaskIds.get(id) === agentId)
+                  if (agentId && known && !stillRunning) {
+                    this.dropInterimEntries(agentId, session.sessionId)
+                    unfinishedLaunches.set(resultBlock.tool_use_id, known.name)
+                    launchTaskIds.set(resultBlock.tool_use_id, agentId)
+                    this.backgroundSubagents.set(resultBlock.tool_use_id, { childName: known.name, parent: known.parent, sessionId: session.sessionId, taskId: agentId })
+                  }
+                }
+                const stoppedTask = resultBlock.tool_use_id ? taskStopCalls.get(resultBlock.tool_use_id) : undefined
+                if (stoppedTask) {
+                  taskStopCalls.delete(resultBlock.tool_use_id)
+                  if (taskStopSucceeded(resultBlock.content, entry.toolUseResult)) finish({ taskIds: [stoppedTask], status: 'stopped', summary: '', interim: false })
+                }
+                const readTask = resultBlock.tool_use_id ? taskOutputCalls.get(resultBlock.tool_use_id) : undefined
+                if (readTask) {
+                  taskOutputCalls.delete(resultBlock.tool_use_id)
+                  const status = finishedTaskOutputStatus(resultBlock.content)
+                  if (status) finish({ taskIds: [readTask], status, summary: '', interim: false })
                 }
                 // Clear matched pending tool call
                 if (resultBlock.tool_use_id) {
@@ -706,6 +1012,16 @@ export class TranscriptParser {
           }
         } catch (err) { log.debug('Skipping unparseable transcript line:', err) }
       }
+      // Running subagents get a node at attach (see takeRunningSubagents).
+      // Finished ones are marked spawned so a later write to their transcript
+      // (e.g. a SendMessage resume, whose finish carries another tool_use ID)
+      // can't bring them back as a node that never completes.
+      // One entry per running launch: two running under one name are two.
+      const running = [...unfinishedLaunches].map(([id, name]) => ({ name, taskId: launchTaskIds.get(id) }))
+      for (const name of launchedNames) {
+        if (!running.some(r => r.name === name)) session.spawnedSubagents.add(name)
+      }
+      this.runningAtAttach.set(session.sessionId, running)
       log.info(`Pre-scanned ${session.seenToolUseIds.size} existing tool_use IDs, ${catchUpEntries.length} entries total`)
 
       return catchUpEntries

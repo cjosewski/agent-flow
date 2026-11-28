@@ -169,6 +169,9 @@ export interface SubagentState {
   /** Node has been completed (Workflow subagents complete when their Workflow
    *  tool_result arrives). Cleared if the transcript starts growing again. */
   completed: boolean
+  /** When the entry that completed it was written (ms), if known: only output
+   *  written after that revives it. */
+  completedAt?: number
 }
 
 /** State tracked for a single watched Claude Code session */

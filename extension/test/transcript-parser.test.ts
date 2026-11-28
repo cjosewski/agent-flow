@@ -91,7 +91,8 @@ function taskNotification(toolUseId: string, status = 'completed', result = 'Fou
     type: 'user', uuid: `n-${toolUseId}-${status}`, origin: { kind: 'task-notification' },
     message: { role: 'user', content: [
       '<task-notification>',
-      '<task-id>abc123</task-id>',
+      // Each task has its own id (none of these match asyncLaunch's agentId)
+      `<task-id>task-${toolUseId}</task-id>`,
       `<tool-use-id>${toolUseId}</tool-use-id>`,
       `<status>${status}</status>`,
       '<summary>Agent "Find callers" finished</summary>',
@@ -264,9 +265,16 @@ describe('tool call ids (#107)', () => {
 })
 
 describe('parseTaskNotification', () => {
-  it('extracts the tool use id, status and result', () => {
+  it('extracts the tool use id, task id, status and result', () => {
     const text = taskNotification('toolu_9', 'killed', 'a &gt; b').message.content as string
-    assert.deepEqual(parseTaskNotification(text), { toolUseId: 'toolu_9', status: 'killed', summary: 'a > b' })
+    assert.deepEqual(parseTaskNotification(text), { toolUseId: 'toolu_9', taskIds: ['task-toolu_9'], status: 'killed', summary: 'a > b', interim: false })
+  })
+
+  it('reads notices with only task ids, and flags interim ones', () => {
+    const batch = '<task-notification>\n<task-id>a1</task-id>\n<task-id>a2</task-id>\n<status>failed</status>\n<summary>2 background agent task(s) from the previous session have no completion record.</summary>\n</task-notification>'
+    assert.deepEqual(parseTaskNotification(batch), { taskIds: ['a1', 'a2'], status: 'failed', summary: '2 background agent task(s) from the previous session have no completion record.', interim: false })
+    const waiting = '<task-notification>\n<task-id>a1</task-id>\n<tool-use-id>toolu_1</tool-use-id>\n<status>completed</status>\n<summary>Agent "X" is waiting on its own background work</summary>\n</task-notification>'
+    assert.equal(parseTaskNotification(waiting)?.interim, true)
   })
 
   it('returns null for other content', () => {

@@ -12,9 +12,9 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import { AgentEvent, SubagentState, WatchedSession, emitSubagentSpawn } from './protocol'
-import { SESSION_ID_DISPLAY, ORCHESTRATOR_NAME, SUBAGENT_ID_SUFFIX_LENGTH, generateSubagentFallbackName, resolveSubagentChildName } from './constants'
+import { SESSION_ID_DISPLAY, ORCHESTRATOR_NAME, SUBAGENT_ID_SUFFIX_LENGTH, ACTIVE_SESSION_AGE_S, generateSubagentFallbackName, resolveSubagentChildName } from './constants'
 import { readNewFileLines } from './fs-utils'
-import { TranscriptParser } from './transcript-parser'
+import { TranscriptParser, writtenAfter } from './transcript-parser'
 import { handlePermissionDetection, PermissionDetectionDelegate } from './permission-detection'
 import { createLogger } from './logger'
 
@@ -219,6 +219,28 @@ export function scanSubagentToolUses(content: string): { seen: Set<string>; pend
   return { seen, pending }
 }
 
+/** Whether these transcript lines hold the subagent's own (assistant) output,
+ *  and when the latest of it was written (ms; NaN if no timestamps). */
+function modelOutputIn(lines: string[]): { found: boolean; latestAt: number } {
+  let found = false
+  let latestAt = NaN
+  for (const line of lines) {
+    let entry: unknown
+    try { entry = JSON.parse(line) } catch { continue }
+    if (!entry || typeof entry !== 'object' || (entry as { type?: unknown }).type !== 'assistant') continue
+    found = true
+    const ts = (entry as { timestamp?: unknown }).timestamp
+    const at = typeof ts === 'string' ? Date.parse(ts) : NaN
+    if (Number.isFinite(at) && !(at <= latestAt)) latestAt = at
+  }
+  return { found, latestAt }
+}
+
+/** Workflow subagents write under `subagents/workflows/<runId>/`. */
+function isWorkflowSubagent(filePath: string): boolean {
+  return filePath.includes(`${path.sep}workflows${path.sep}`)
+}
+
 function startWatchingSubagentFile(
   delegate: SubagentWatcherDelegate,
   parser: TranscriptParser,
@@ -249,8 +271,10 @@ function startWatchingSubagentFile(
   // Pre-scan existing content for dedup IDs and determine if the subagent
   // is still active (has unmatched tool_use blocks = pending work).
   let pendingToolUseIds = new Set<string>()
+  let ageSeconds = 0
   try {
     const stat = fs.statSync(filePath)
+    ageSeconds = (Date.now() - stat.mtimeMs) / 1000
     if (stat.size > 0) {
       const scan = scanSubagentToolUses(fs.readFileSync(filePath, 'utf-8'))
       for (const id of scan.seen) state.seenToolUseIds.add(id)
@@ -259,13 +283,25 @@ function startWatchingSubagentFile(
     }
   } catch (err) { log.debug('Subagent initial read failed:', err) }
 
-  // Only emit spawn for subagents that are still active (have pending work)
-  // AND haven't already been spawned by the transcript parser.
-  const alreadySpawned = session.spawnedSubagents.has(agentName)
-  state.spawnEmitted = pendingToolUseIds.size > 0 || alreadySpawned
-  if (pendingToolUseIds.size > 0 && !alreadySpawned) {
-    session.spawnedSubagents.add(agentName)
-    emitSubagentSpawn(delegate, ORCHESTRATOR_NAME, agentName, agentName, sessionId)
+  // Agent/Task subagents: the parent transcript decides (it spawns running
+  // launches and marks finished ones in spawnedSubagents). Workflow
+  // subagents have no launch of their own, so each transcript is its own
+  // node: a label reused by a later run is a new node.
+  if (isWorkflowSubagent(filePath)) {
+    // A tool call left open in a transcript nobody has written to lately is a
+    // cancelled run, not a running agent
+    const running = pendingToolUseIds.size > 0 && ageSeconds <= ACTIVE_SESSION_AGE_S
+    state.spawnEmitted = running
+    if (running) emitSubagentSpawn(delegate, ORCHESTRATOR_NAME, agentName, agentName, sessionId)
+  } else {
+    // Only emit spawn for subagents that are still active (have pending work)
+    // AND haven't already been spawned by the transcript parser.
+    const alreadySpawned = session.spawnedSubagents.has(agentName)
+    state.spawnEmitted = pendingToolUseIds.size > 0 || alreadySpawned
+    if (pendingToolUseIds.size > 0 && !alreadySpawned) {
+      session.spawnedSubagents.add(agentName)
+      emitSubagentSpawn(delegate, ORCHESTRATOR_NAME, agentName, agentName, sessionId)
+    }
   }
 
   // Watch for new content
@@ -302,10 +338,18 @@ export function readSubagentNewLines(
     return
   }
 
-  // Lazily emit spawn on first new content if not already emitted
-  if (!state.spawnEmitted) {
+  // Only the subagent's own output shows it is working. A killed or stopped
+  // run still gets a rejected tool_result and an interrupt marker appended,
+  // which must not bring its node back.
+  const output = modelOutputIn(result.lines)
+  const modelOutput = output.found
+
+  // Lazily emit spawn on first new output if not already emitted
+  if (!state.spawnEmitted && modelOutput) {
     state.spawnEmitted = true
-    if (!session.spawnedSubagents.has(state.agentName)) {
+    if (isWorkflowSubagent(filePath)) {
+      emitSubagentSpawn(delegate, ORCHESTRATOR_NAME, state.agentName, state.agentName, sessionId)
+    } else if (!session.spawnedSubagents.has(state.agentName)) {
       session.spawnedSubagents.add(state.agentName)
       emitSubagentSpawn(delegate, ORCHESTRATOR_NAME, state.agentName, state.agentName, sessionId)
     }
@@ -314,9 +358,18 @@ export function readSubagentNewLines(
   // Node was completed (e.g. by its Workflow tool_result) but the transcript is
   // being written again — a resumed run. Revive it, mirroring how the
   // orchestrator node is resurrected in resetInactivityTimer.
-  if (state.completed) {
+  // Output from before the completion, only read now (the main transcript is
+  // read first), is not a resumed run.
+  if (state.completed && modelOutput && writtenAfter(output.latestAt, state.completedAt)) {
     state.completed = false
+    state.completedAt = undefined
     emitSubagentSpawn(delegate, ORCHESTRATOR_NAME, state.agentName, state.agentName, sessionId)
+  }
+
+  // A background subagent closed by an interim notice ("waiting on its own
+  // background work") is working again. Its transcript is agent-<agentId>.jsonl.
+  if (modelOutput && !isWorkflowSubagent(filePath)) {
+    parser.resumeInterimSubagent(path.basename(filePath, '.jsonl').replace(/^agent-/, ''), sessionId, output.latestAt)
   }
 
   for (const line of result.lines) {
