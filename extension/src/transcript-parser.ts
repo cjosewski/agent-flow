@@ -94,6 +94,13 @@ function parseAgentToolUseResult(toolUseResult: unknown): { isAsync: boolean; mo
   }
 }
 
+/** A background Workflow launch, from the `toolUseResult` of its tool_result.
+ *  The run's subagents write under `subagents/workflows/<runId>/`. */
+function parseWorkflowLaunch(toolUseResult: unknown): { runId?: string } | null {
+  if (!isRecord(toolUseResult) || toolUseResult.status !== 'async_launched') return null
+  return { runId: typeof toolUseResult.runId === 'string' && toolUseResult.runId ? toolUseResult.runId : undefined }
+}
+
 const TASK_NOTIFICATION_PREFIX = '<task-notification'
 
 /** Text of a user entry's content, whether a plain string or text blocks. */
@@ -134,6 +141,8 @@ export class TranscriptParser {
   /** Background Agent/Task launches waiting for their <task-notification>, keyed by tool_use ID.
    *  Their tool_result only confirms the launch; the real finish arrives later. */
   private backgroundSubagents = new Map<string, { childName: string; parent: string; sessionId?: string }>()
+  /** Background Workflow runs waiting for their <task-notification>, keyed by tool_use ID. */
+  private backgroundWorkflows = new Map<string, { parent: string; runId?: string }>()
 
   constructor(private delegate: TranscriptParserDelegate) {}
 
@@ -425,8 +434,15 @@ export class TranscriptParser {
 
     // A Workflow run finishing: its subagents live under subagents/workflows/
     // and never produce Task/Agent tool_results, so complete their nodes now.
+    // A background launch only confirms the start: the run finishes when its
+    // <task-notification> arrives (see handleTaskNotification).
     if (toolName === 'Workflow') {
-      this.completeWorkflowSubagents(agentName, sessionId)
+      const launch = parseWorkflowLaunch(toolUseResult)
+      if (launch) {
+        this.backgroundWorkflows.set(block.tool_use_id, { parent: agentName, runId: launch.runId })
+      } else {
+        this.completeWorkflowSubagents(agentName, sessionId)
+      }
     }
 
     // Detect errors in tool output
@@ -484,6 +500,12 @@ export class TranscriptParser {
     notification: { toolUseId: string; status: string; summary: string },
     sessionId?: string,
   ): void {
+    const wf = this.backgroundWorkflows.get(notification.toolUseId)
+    if (wf) {
+      this.backgroundWorkflows.delete(notification.toolUseId)
+      this.completeWorkflowSubagents(wf.parent, sessionId, wf.runId)
+      return
+    }
     const bg = this.backgroundSubagents.get(notification.toolUseId)
     if (!bg) return
     this.backgroundSubagents.delete(notification.toolUseId)
@@ -507,8 +529,11 @@ export class TranscriptParser {
    * workflow-path subagent that is idle. Agents belonging to a still-running
    * concurrent Workflow are mid-tool — they hold unmatched pending tool calls
    * — and are left alone.
+   *
+   * With a `runId` (a background run whose notification arrived), only that
+   * run's subagents are completed, busy or not: the run is over.
    */
-  private completeWorkflowSubagents(parentName: string, sessionId?: string): void {
+  private completeWorkflowSubagents(parentName: string, sessionId?: string, runId?: string): void {
     if (!sessionId) return
     // Pick up nested transcripts written since the last directory scan — the
     // flat fs.watch fallback (Linux/Node 18 hosts) can't see writes below
@@ -516,11 +541,13 @@ export class TranscriptParser {
     this.delegate.scanSubagents?.(sessionId)
     const session = this.delegate.getSession(sessionId)
     if (!session) return
-    const marker = `${path.sep}workflows${path.sep}`
+    const marker = runId
+      ? `${path.sep}workflows${path.sep}${runId}${path.sep}`
+      : `${path.sep}workflows${path.sep}`
     for (const [filePath, state] of session.subagentWatchers) {
       if (!filePath.includes(marker)) continue
       if (!state.spawnEmitted || state.completed) continue
-      if (state.pendingToolCalls.size > 0) continue
+      if (!runId && state.pendingToolCalls.size > 0) continue
       state.completed = true
       this.delegate.emit({
         time: this.delegate.elapsed(sessionId),
@@ -595,11 +622,17 @@ export class TranscriptParser {
         if (!line.trim()) { continue }
         try {
           const entry = JSON.parse(line.trim()) as TranscriptEntry & { toolUseResult?: unknown }
+          // Only user/assistant turns count: other entries, such as
+          // `api-request-blob`, repeat earlier tool_use blocks and messages.
+          if (entry.type !== 'user' && entry.type !== 'assistant') { continue }
           // Track background subagents still running at attach time, so the
           // <task-notification> that arrives later can complete them.
           if (entry.type === 'user' && entry.message) {
             const notification = parseTaskNotification(userContentText(entry.message.content))
-            if (notification) { this.backgroundSubagents.delete(notification.toolUseId) }
+            if (notification) {
+              this.backgroundSubagents.delete(notification.toolUseId)
+              this.backgroundWorkflows.delete(notification.toolUseId)
+            }
           }
           // Build dedup sets for tool_use blocks and messages + accumulate token counts
           const isUser = entry.message?.role === 'user' || entry.message?.role === 'human'
@@ -625,6 +658,10 @@ export class TranscriptParser {
                 const childName = resultBlock.tool_use_id ? this.subagentChildNames.get(resultBlock.tool_use_id) : undefined
                 if (childName && parseAgentToolUseResult(entry.toolUseResult).isAsync) {
                   this.backgroundSubagents.set(resultBlock.tool_use_id, { childName, parent: ORCHESTRATOR_NAME, sessionId: session.sessionId })
+                }
+                if (resultBlock.tool_use_id && session.pendingToolCalls.get(resultBlock.tool_use_id)?.name === 'Workflow') {
+                  const launch = parseWorkflowLaunch(entry.toolUseResult)
+                  if (launch) { this.backgroundWorkflows.set(resultBlock.tool_use_id, { parent: ORCHESTRATOR_NAME, runId: launch.runId }) }
                 }
                 // Clear matched pending tool call
                 if (resultBlock.tool_use_id) {

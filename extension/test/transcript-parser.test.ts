@@ -182,6 +182,27 @@ describe('background subagents (#92)', () => {
   })
 })
 
+describe('prescan ignores api-request-blob entries', () => {
+  it('does not treat repeated tool_use blocks as still pending', () => {
+    const { session, parser } = setup()
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-parser-'))
+    const file = path.join(dir, 'session.jsonl')
+    const blob = {
+      type: 'api-request-blob',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Read', input: { file_path: 'a.ts' } }] },
+    }
+    const history = [
+      { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Read', input: { file_path: 'a.ts' } }] } },
+      { type: 'user', uuid: 'r1', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'contents' }] } },
+      blob,
+    ].map(e => JSON.stringify(e)).join('\n') + '\n'
+    fs.writeFileSync(file, history)
+    parser.prescanExistingContent(file, Buffer.byteLength(history), session)
+
+    assert.equal(session.pendingToolCalls.size, 0)
+  })
+})
+
 describe('subagent model (#91)', () => {
   it("emits the subagent's resolved model from the launch result", () => {
     const { events, feed } = setup()

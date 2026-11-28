@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { collectSubagentJsonlFiles, newestSubagentMtime } from '../src/subagent-watcher'
+import { collectSubagentJsonlFiles, newestSubagentMtime, scanSubagentToolUses } from '../src/subagent-watcher'
 
 describe('collectSubagentJsonlFiles', () => {
   let root: string
@@ -108,5 +108,35 @@ describe('newestSubagentMtime', () => {
 
   it('returns 0 for a missing directory instead of throwing', () => {
     assert.equal(newestSubagentMtime(path.join(root, 'does-not-exist')), 0)
+  })
+})
+
+/**
+ * Attach-time scan of an existing subagent transcript. A subagent with
+ * unmatched tool_use blocks is treated as still running and gets a node.
+ * Newer Claude Code also writes `api-request-blob` entries that repeat earlier
+ * assistant tool_use blocks; counting those made every finished subagent look
+ * active, flooding the canvas with stale nodes.
+ */
+describe('scanSubagentToolUses', () => {
+  const line = (entry: unknown) => JSON.stringify(entry)
+  const toolUse = (id: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Edit', input: {} }] } })
+  const toolResult = (id: string) => ({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } })
+
+  it('reports tool_use blocks without a result as pending', () => {
+    const { seen, pending } = scanSubagentToolUses([line(toolUse('t1')), line(toolResult('t1')), line(toolUse('t2'))].join('\n'))
+    assert.deepEqual([...seen].sort(), ['t1', 't2'])
+    assert.deepEqual([...pending], ['t2'])
+  })
+
+  it('ignores api-request-blob copies of earlier tool_use blocks', () => {
+    const blob = { type: 'api-request-blob', message: { role: 'assistant', content: [{ type: 'thinking', thinking: '' }, { type: 'tool_use', id: 't1', name: 'Edit', input: {} }] } }
+    const { pending } = scanSubagentToolUses([line(toolUse('t1')), line(toolResult('t1')), line(blob)].join('\n'))
+    assert.equal(pending.size, 0)
+  })
+
+  it('skips blank and unparseable lines', () => {
+    const { pending } = scanSubagentToolUses(['', 'not json', line(toolUse('t1'))].join('\r\n'))
+    assert.deepEqual([...pending], ['t1'])
   })
 })

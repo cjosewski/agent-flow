@@ -192,6 +192,33 @@ export function moveSubagentWatchers(
   }
 }
 
+/** Scan an existing subagent transcript for tool_use IDs (`seen`) and those
+ *  without a tool_result yet (`pending`). Only user/assistant turns count:
+ *  other entries, such as `api-request-blob`, repeat earlier tool_use blocks. */
+export function scanSubagentToolUses(content: string): { seen: Set<string>; pending: Set<string> } {
+  const seen = new Set<string>()
+  const pending = new Set<string>()
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    try {
+      const raw: unknown = JSON.parse(line.trim())
+      const entry = raw as { type?: string; message?: { content?: Array<{ type: string; id?: string; tool_use_id?: string }> } }
+      if (!raw || typeof raw !== 'object') continue
+      if (entry.type !== 'user' && entry.type !== 'assistant') continue
+      if (!entry.message || !Array.isArray(entry.message.content)) continue
+      for (const block of entry.message.content) {
+        if (block.type === 'tool_use' && block.id) {
+          seen.add(block.id)
+          pending.add(block.id)
+        } else if (block.type === 'tool_result' && block.tool_use_id) {
+          pending.delete(block.tool_use_id)
+        }
+      }
+    } catch { /* skip unparseable subagent transcript lines */ }
+  }
+  return { seen, pending }
+}
+
 function startWatchingSubagentFile(
   delegate: SubagentWatcherDelegate,
   parser: TranscriptParser,
@@ -221,28 +248,13 @@ function startWatchingSubagentFile(
 
   // Pre-scan existing content for dedup IDs and determine if the subagent
   // is still active (has unmatched tool_use blocks = pending work).
-  const pendingToolUseIds = new Set<string>()
+  let pendingToolUseIds = new Set<string>()
   try {
     const stat = fs.statSync(filePath)
     if (stat.size > 0) {
-      const content = fs.readFileSync(filePath, 'utf-8')
-      for (const line of content.split(/\r?\n/)) {
-        if (!line.trim()) continue
-        try {
-          const raw: unknown = JSON.parse(line.trim())
-          const entry = raw as { message?: { content?: Array<{ type: string; id?: string; tool_use_id?: string }> } }
-          if (raw && typeof raw === 'object' && entry.message && Array.isArray(entry.message.content)) {
-            for (const block of entry.message.content) {
-              if (block.type === 'tool_use' && block.id) {
-                state.seenToolUseIds.add(block.id)
-                pendingToolUseIds.add(block.id)
-              } else if (block.type === 'tool_result' && block.tool_use_id) {
-                pendingToolUseIds.delete(block.tool_use_id)
-              }
-            }
-          }
-        } catch { /* skip unparseable subagent transcript lines */ }
-      }
+      const scan = scanSubagentToolUses(fs.readFileSync(filePath, 'utf-8'))
+      for (const id of scan.seen) state.seenToolUseIds.add(id)
+      pendingToolUseIds = scan.pending
       state.fileSize = stat.size
     }
   } catch (err) { log.debug('Subagent initial read failed:', err) }

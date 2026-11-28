@@ -11,6 +11,8 @@
 
 import { describe, it, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
 import * as path from 'node:path'
 import { TranscriptParser } from '../src/transcript-parser'
 import { AgentEvent, SubagentState, WatchedSession } from '../src/protocol'
@@ -160,5 +162,142 @@ describe('Workflow subagent completion', () => {
     process(toolResultLine('toolu_wf1', 'done'))
 
     assert.equal(completionsFor('workflow-subagent-ccc333').length, 0)
+  })
+})
+
+/**
+ * Background Workflow runs: the Workflow tool_result only confirms the launch
+ * (toolUseResult.status === 'async_launched', with the run's wf_<id> runId).
+ * The run really finishes when a <task-notification> for that tool_use_id
+ * arrives, so that is when its subagents complete.
+ */
+describe('background Workflow subagent completion', () => {
+  let session: WatchedSession
+  let events: AgentEvent[]
+  let parser: TranscriptParser
+
+  const process = (line: string) =>
+    parser.processTranscriptLine(line, 'Orchestrator', session.pendingToolCalls, session.seenToolUseIds, SESSION_ID, session.seenMessageHashes)
+
+  const completionsFor = (name: string) =>
+    events.filter(e => e.type === 'agent_complete' && (e.payload as { name: string }).name === name)
+
+  const asyncLaunchLine = (toolUseId: string, runId: string) => JSON.stringify({
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: 'Workflow launched in background.' }] },
+    toolUseResult: { status: 'async_launched', taskType: 'local_workflow', runId },
+  })
+
+  const notificationLine = (toolUseId: string, status = 'completed') => JSON.stringify({
+    type: 'user',
+    message: { role: 'user', content: [
+      '<task-notification>',
+      '<task-id>wk1</task-id>',
+      `<tool-use-id>${toolUseId}</tool-use-id>`,
+      `<status>${status}</status>`,
+      '<summary>Dynamic workflow "review" completed</summary>',
+      '</task-notification>',
+    ].join('\n') },
+  })
+
+  beforeEach(() => {
+    session = makeSession()
+    events = []
+    parser = new TranscriptParser({
+      emit: (event) => events.push(event),
+      elapsed: () => 0,
+      getSession: () => session,
+      fireSessionLifecycle: () => {},
+      emitContextUpdate: () => {},
+      scanSubagents: () => {},
+    })
+  })
+
+  it('does not complete subagents at launch', () => {
+    const idle = makeSubagentState('review:a')
+    session.subagentWatchers.set(subagentPath(session, 'workflows', 'wf_run-1', 'agent-a.jsonl'), idle)
+
+    process(toolUseLine('toolu_wf1', 'Workflow'))
+    process(asyncLaunchLine('toolu_wf1', 'wf_run-1'))
+
+    assert.equal(completionsFor('review:a').length, 0)
+    assert.equal(idle.completed, false)
+  })
+
+  it("completes the run's subagents when its task-notification arrives", () => {
+    const idle = makeSubagentState('review:a')
+    // A run that finished leaves no live tool calls behind, but a stray
+    // unmatched one must not keep the node on screen forever.
+    const stray = makeSubagentState('review:b', {
+      pendingToolCalls: new Map([['toolu_x', { name: 'Bash', args: '', startTime: Date.now() }]]),
+    })
+    session.subagentWatchers.set(subagentPath(session, 'workflows', 'wf_run-1', 'agent-a.jsonl'), idle)
+    session.subagentWatchers.set(subagentPath(session, 'workflows', 'wf_run-1', 'agent-b.jsonl'), stray)
+
+    process(toolUseLine('toolu_wf1', 'Workflow'))
+    process(asyncLaunchLine('toolu_wf1', 'wf_run-1'))
+    process(notificationLine('toolu_wf1'))
+
+    assert.equal(completionsFor('review:a').length, 1)
+    assert.equal(completionsFor('review:b').length, 1)
+    const ret = events.find(e => e.type === 'subagent_return' && (e.payload as { child: string }).child === 'review:a')
+    assert.equal((ret!.payload as { parent: string }).parent, 'Orchestrator')
+  })
+
+  it("leaves a concurrent run's subagents alone, then completes them on their own notification", () => {
+    const first = makeSubagentState('impl:1')
+    const second = makeSubagentState('impl:2')
+    session.subagentWatchers.set(subagentPath(session, 'workflows', 'wf_run-1', 'agent-1.jsonl'), first)
+    session.subagentWatchers.set(subagentPath(session, 'workflows', 'wf_run-2', 'agent-2.jsonl'), second)
+
+    process(toolUseLine('toolu_wf1', 'Workflow'))
+    process(asyncLaunchLine('toolu_wf1', 'wf_run-1'))
+    process(toolUseLine('toolu_wf2', 'Workflow'))
+    process(asyncLaunchLine('toolu_wf2', 'wf_run-2'))
+
+    process(notificationLine('toolu_wf1'))
+    assert.equal(completionsFor('impl:1').length, 1)
+    assert.equal(completionsFor('impl:2').length, 0)
+
+    process(notificationLine('toolu_wf2'))
+    assert.equal(completionsFor('impl:2').length, 1)
+    assert.equal(completionsFor('impl:1').length, 1, 'does not complete a node twice')
+  })
+
+  it('ignores notifications for other tasks and repeats', () => {
+    const idle = makeSubagentState('review:a')
+    session.subagentWatchers.set(subagentPath(session, 'workflows', 'wf_run-1', 'agent-a.jsonl'), idle)
+
+    process(toolUseLine('toolu_wf1', 'Workflow'))
+    process(asyncLaunchLine('toolu_wf1', 'wf_run-1'))
+    process(notificationLine('toolu_bash'))
+    assert.equal(completionsFor('review:a').length, 0)
+
+    process(notificationLine('toolu_wf1'))
+    process(notificationLine('toolu_wf1'))
+    assert.equal(completionsFor('review:a').length, 1)
+  })
+
+  it('completes runs launched before attach once their notification arrives', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-wf-'))
+    const file = path.join(dir, 'session.jsonl')
+    const history = [
+      toolUseLine('toolu_old', 'Workflow'),
+      asyncLaunchLine('toolu_old', 'wf_old'),
+      notificationLine('toolu_old'),
+      toolUseLine('toolu_live', 'Workflow'),
+      asyncLaunchLine('toolu_live', 'wf_live'),
+    ].join('\n') + '\n'
+    fs.writeFileSync(file, history)
+    parser.prescanExistingContent(file, Buffer.byteLength(history), session)
+
+    const live = makeSubagentState('impl:live')
+    session.subagentWatchers.set(subagentPath(session, 'workflows', 'wf_live', 'agent-live.jsonl'), live)
+
+    process(notificationLine('toolu_old'))
+    assert.equal(completionsFor('impl:live').length, 0)
+
+    process(notificationLine('toolu_live'))
+    assert.equal(completionsFor('impl:live').length, 1)
   })
 })
