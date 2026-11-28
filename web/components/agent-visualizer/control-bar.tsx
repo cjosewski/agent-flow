@@ -94,7 +94,7 @@ export function ControlBar(props: ControlBarProps) {
 
 function LiveControlBar({
   currentTime, totalDuration, timelineEvents,
-  eventCount = 0, onEnterReview, isReviewing,
+  eventCount = 0, onEnterReview, onRestart, isReviewing,
 }: ControlBarProps) {
   const [pulseOn, setPulseOn] = useState(true)
   const scrubberEvents = useScrubberEvents(timelineEvents, totalDuration)
@@ -157,6 +157,16 @@ function LiveControlBar({
           }}
         >
           ⏸ Review
+        </button>
+
+        {/* Restart — clears completed history, keeps active agents */}
+        <button
+          onClick={onRestart}
+          title="Clear history (keep active agents)"
+          className="text-sm transition-all shrink-0 hover:scale-110"
+          style={{ color: COLORS.textDim }}
+        >
+          ⟲
         </button>
       </div>
     </div>
