@@ -434,6 +434,7 @@ export function AgentVisualizer() {
         isVSCode={bridge.isVSCode}
         connectionStatus={bridge.connectionStatus}
         runtimes={bridge.runtimes}
+        scope={bridge.scope}
         agentCount={agents.size}
         totalTokens={totalTokens}
         showFileAttention={showFileAttention}

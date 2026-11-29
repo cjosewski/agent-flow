@@ -50,6 +50,9 @@ export class SessionWatcher implements AgentSessionWatcher {
   /** Cache for isContainedProject results — avoids re-reading JSONL files every scan */
   private containedProjectCache = new Map<string, boolean>()
   private scanInterval: NodeJS.Timeout | null = null
+  /** Applied on top of the folder scoping. A session it rejects is not
+   *  attached and is looked at again on every scan. */
+  private sessionFilter: ((sessionId: string) => boolean) | null = null
 
   /** Subagents running per session: name → parent and how many running
    *  subagents share that name. agent_spawn adds one, agent_complete removes
@@ -144,6 +147,17 @@ export class SessionWatcher implements AgentSessionWatcher {
     }
   }
 
+  /** Only attach sessions the filter accepts. Set before start(): attached
+   *  sessions are kept until they end. */
+  setSessionFilter(filter: (sessionId: string) => boolean): void {
+    this.sessionFilter = filter
+  }
+
+  /** Look for sessions now, e.g. after the filter starts accepting one. */
+  rescan(): void {
+    this.scanForActiveSessions()
+  }
+
   start(): void {
     // Scope to the current workspace so we only watch sessions for this project
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
@@ -217,7 +231,10 @@ export class SessionWatcher implements AgentSessionWatcher {
       const watcher = fs.watch(projectDir, (_eventType, filename) => {
         if (filename && filename.endsWith('.jsonl')) {
           const sessionId = path.basename(filename, '.jsonl')
-          if (!this.sessions.has(sessionId)) {
+          // A session the filter rejects writes all the time; rescanning on
+          // each write would be a scan storm. rescan() covers it when the
+          // filter changes its mind.
+          if (!this.sessions.has(sessionId) && this.accepts(sessionId)) {
             this.scanForActiveSessions()
           }
         }
@@ -375,6 +392,7 @@ export class SessionWatcher implements AgentSessionWatcher {
       // Start watching any new active files
       for (const af of activeFiles) {
         if (!this.sessions.has(af.sessionId)) {
+          if (!this.accepts(af.sessionId)) continue
           log.info(`Active session found: ${af.filePath}`)
           this.watchSession(af.sessionId, af.filePath)
         } else {
@@ -385,6 +403,10 @@ export class SessionWatcher implements AgentSessionWatcher {
     } catch (err) {
       log.error('Scan error:', err)
     }
+  }
+
+  private accepts(sessionId: string): boolean {
+    return !this.sessionFilter || this.sessionFilter(sessionId)
   }
 
   private watchSession(sessionId: string, filePath: string): void {

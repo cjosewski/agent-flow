@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useState, useCallback, useRef } from 'react'
-import { vscodeBridge, type ConnectionStatus, type AgentEvent, type SessionInfo } from '@/lib/vscode-bridge'
+import { vscodeBridge, type ConnectionStatus, type AgentEvent, type SessionInfo, type SessionScope } from '@/lib/vscode-bridge'
 import { SimulationEvent } from '@/lib/agent-types'
 
 interface BridgeHookResult {
@@ -17,6 +17,8 @@ interface BridgeHookResult {
   disable1MContext: boolean
   /** Runtimes the extension watches, or null until it reports them. */
   runtimes: string[] | null
+  /** Which sessions the panel is limited to, or null until reported. */
+  scope: SessionScope | null
   /** Open a file in the VS Code editor */
   bridgeOpenFile: (filePath: string, line?: number) => void
   /** Known sessions from the extension */
@@ -53,6 +55,7 @@ export function useVSCodeBridge(): BridgeHookResult {
   )
   const [disable1MContext, setDisable1MContext] = useState(false)
   const [runtimes, setRuntimes] = useState<string[] | null>(null)
+  const [scope, setScope] = useState<SessionScope | null>(null)
   const pendingEventsRef = useRef<SimulationEvent[]>([])
   const [, setEventVersion] = useState(0) // trigger re-render on new events
 
@@ -174,6 +177,7 @@ export function useVSCodeBridge(): BridgeHookResult {
       if (config.showMockData !== undefined) { setUseMockData(config.showMockData) }
       if (config.disable1MContext !== undefined) { setDisable1MContext(config.disable1MContext) }
       if (config.runtimes !== undefined) { setRuntimes(config.runtimes) }
+      if (config.scope !== undefined) { setScope(config.scope) }
     })
 
     // Session lifecycle tracking
@@ -324,6 +328,7 @@ export function useVSCodeBridge(): BridgeHookResult {
     useMockData,
     disable1MContext,
     runtimes,
+    scope,
     bridgeOpenFile,
     sessions,
     selectedSessionId,

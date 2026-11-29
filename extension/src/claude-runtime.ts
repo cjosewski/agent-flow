@@ -27,7 +27,7 @@ import {
 } from './discovery'
 import { createLogger } from './logger'
 import { wireWatcherToPanel } from './session-runtime'
-import type { AgentRuntime } from './session-runtime'
+import type { AgentRuntime, RuntimeScope } from './session-runtime'
 
 const log = createLogger('ClaudeRuntime')
 
@@ -51,6 +51,7 @@ function filterOrchestratorCompletion(event: AgentEvent): AgentEvent | null {
 
 export async function startClaudeRuntime(
   context: vscode.ExtensionContext,
+  scope: RuntimeScope,
 ): Promise<AgentRuntime> {
   // ─── Hook server ───────────────────────────────────────────────────────────
   const hookServer = new HookServer()
@@ -84,16 +85,25 @@ export async function startClaudeRuntime(
   const watcher = new SessionWatcher()
   context.subscriptions.push(watcher)
 
+  // Only sessions run by a process of this window. Installed before start():
+  // the first scan attaches synchronously.
+  const { ownership } = scope
+  watcher.setSessionFilter(id => ownership.isClaudeSessionOwned(id))
+  const ownershipSub = ownership.onDidChange(() => watcher.rescan())
+
   // Route hook events → panel, but filter out events the watcher already owns
   if (hookPort !== HOOK_SERVER_NOT_STARTED) {
     hookServer.onEvent((event) => {
       const panel = VisualizerPanel.getCurrent()
       if (!panel || !panel.isReady) return
 
+      // The hook script forwards every Claude Code session in this folder,
+      // including ones of other windows and external terminals. An attached
+      // session stays even once its process exits, so its last events arrive.
       const eventSessionId = event.sessionId
-      const watcherHandlesThis = eventSessionId
-        ? watcher.isSessionActive(eventSessionId)
-        : watcher.isActive()
+      if (!eventSessionId) return
+      const watcherHandlesThis = watcher.isSessionActive(eventSessionId)
+      if (!watcherHandlesThis && !ownership.isClaudeSessionOwned(eventSessionId)) return
 
       if (watcherHandlesThis) {
         const agentName = event.payload?.agent ?? event.payload?.name
@@ -139,6 +149,7 @@ export async function startClaudeRuntime(
     // gracefully via PID checks. This avoids breaking multi-window setups and
     // means hooks survive VS Code restarts without reconfiguration.
     if (workspace) { removeDiscoveryFile(workspace) }
+    ownershipSub.dispose()
     wiring.dispose()
     hookServer.dispose()
     watcher.dispose()

@@ -58,7 +58,7 @@ interface WatchedCodexSession {
   parser: CodexRolloutParser
 }
 
-function codexHome(): string {
+export function codexHome(): string {
   return process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 }
 
@@ -196,14 +196,26 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
   private scanInterval: NodeJS.Timeout | null = null
   /** One-shot flag so the cwd-mismatch hint is logged at most once per process. */
   private cwdMismatchWarned = false
+  /** Applied on top of the workspace match. A rollout it rejects is looked at
+   *  again on every scan. */
+  private sessionFilter: ((sessionId: string) => boolean) | null = null
+  /** Active rollouts of this workspace the filter rejected: session id → file. */
+  private rejected = new Map<string, string>()
+  /** The rejected ids last reported through onHiddenSessionsChange. */
+  private reportedHidden = ''
+  /** While a scan runs, changes to the rejected set are reported once at its end. */
+  private scanDepth = 0
 
   private readonly _onEvent = new TypedEventEmitter<AgentEvent>()
   private readonly _onSessionDetected = new TypedEventEmitter<string>()
   private readonly _onSessionLifecycle = new TypedEventEmitter<SessionLifecycleEvent>()
+  private readonly _onHiddenSessionsChange = new TypedEventEmitter<void>()
 
   readonly onEvent = this._onEvent.event
   readonly onSessionDetected = this._onSessionDetected.event
   readonly onSessionLifecycle = this._onSessionLifecycle.event
+  /** hiddenSessionIds() changed: a rollout was rejected, aged out or attached. */
+  readonly onHiddenSessionsChange = this._onHiddenSessionsChange.event
 
   /** Workspace path used as a cwd filter — Codex sessions are attached only if
    *  their session_meta.cwd matches this path (or is under it). Pass null/undefined
@@ -254,6 +266,40 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     }
   }
 
+  /** Only attach sessions the filter accepts. Set before start(): attached
+   *  sessions are kept until they end. */
+  setSessionFilter(filter: (sessionId: string) => boolean): void {
+    this.sessionFilter = filter
+  }
+
+  /** Look for sessions now, e.g. after the filter starts accepting one.
+   *  Rejected rollouts are re-inspected too: an older one resumed may sit
+   *  outside the recent directories a scan covers. */
+  rescan(): void {
+    if (this.disposed) return
+    this.scanDepth++
+    try {
+      const rejected = [...this.rejected.values()]
+      this.rejected.clear()
+      for (const file of rejected) this.inspectRollout(file)
+      this.scanForSessions()
+    } finally { this.scanDepth-- }
+    this.reportHidden()
+  }
+
+  private reportHidden(): void {
+    if (this.scanDepth > 0 || this.disposed) return
+    const ids = [...this.rejected.keys()].sort().join(',')
+    if (ids === this.reportedHidden) return
+    this.reportedHidden = ids
+    this._onHiddenSessionsChange.fire()
+  }
+
+  /** Active sessions of this workspace the filter rejected. */
+  hiddenSessionIds(): string[] {
+    return [...this.rejected.keys()]
+  }
+
   start(): void {
     if (this.workspace) {
       this.workspacePath = this.resolvePath(this.workspace)
@@ -294,14 +340,18 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
 
   private scanForSessions(): void {
     let skippedByCwd = 0
-    for (const dir of recentSessionDirs(this.root, new Date())) {
-      let entries: string[]
-      try { entries = fs.readdirSync(dir) } catch { continue }
-      this.watchDay(dir)
-      for (const name of entries) {
-        if (this.inspectRollout(path.join(dir, name)) === 'other-workspace') skippedByCwd++
+    this.scanDepth++
+    try {
+      for (const dir of recentSessionDirs(this.root, new Date())) {
+        let entries: string[]
+        try { entries = fs.readdirSync(dir) } catch { continue }
+        this.watchDay(dir)
+        for (const name of entries) {
+          if (this.inspectRollout(path.join(dir, name)) === 'other-workspace') skippedByCwd++
+        }
       }
-    }
+    } finally { this.scanDepth-- }
+    this.reportHidden()
 
     // Recent Codex activity exists but none of it belongs to this workspace —
     // the #1 reason users see no Codex events. Say so once, loudly enough to
@@ -344,10 +394,15 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
   private inspectRollout(filePath: string): 'other-workspace' | void {
     const name = path.basename(filePath)
     if (this.disposed || !name.startsWith('rollout-') || !name.endsWith('.jsonl')) return
-    if (this.sessions.has(this.sessionIdFor(filePath))) return
+    const sessionId = this.sessionIdFor(filePath)
+    if (this.sessions.has(sessionId)) return
 
     let stat: fs.Stats
-    try { stat = fs.statSync(filePath) } catch { this.examined.delete(filePath); return }
+    try { stat = fs.statSync(filePath) } catch {
+      this.examined.delete(filePath)
+      if (this.rejected.delete(sessionId)) this.reportHidden()
+      return
+    }
     if (!stat.isFile() || !stat.size) return
     const previous = this.examined.get(filePath)
     if (previous?.size === stat.size && previous.mtimeMs === stat.mtimeMs) return
@@ -365,10 +420,20 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     if (lastActivity < cutoff) {
       try { lastActivity = Math.max(lastActivity, latestRolloutTimestamp(filePath, stat.size)) }
       catch { this.examined.delete(filePath); return }
-      if (lastActivity < cutoff) return
+      if (lastActivity < cutoff) {
+        if (this.rejected.delete(sessionId)) this.reportHidden()
+        return
+      }
     }
     this.examined.delete(filePath)
+    if (this.sessionFilter && !this.sessionFilter(sessionId)) {
+      this.rejected.set(sessionId, filePath)
+      this.reportHidden()
+      return
+    }
+    const wasRejected = this.rejected.delete(sessionId)
     this.attachSession(filePath, stat, lastActivity)
+    if (wasRejected) this.reportHidden()
   }
 
   private sessionIdFor(filePath: string): string {
@@ -525,8 +590,10 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     }
     this.sessions.clear()
     this.examined.clear()
+    this.rejected.clear()
     this._onEvent.dispose()
     this._onSessionDetected.dispose()
     this._onSessionLifecycle.dispose()
+    this._onHiddenSessionsChange.dispose()
   }
 }

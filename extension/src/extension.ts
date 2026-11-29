@@ -1,12 +1,18 @@
 import * as vscode from 'vscode'
+import * as os from 'os'
+import * as path from 'path'
 import { VisualizerPanel } from './webview-provider'
 import { JsonlEventSource } from './event-source'
 import { WebviewToExtensionMessage } from './protocol'
 import { startClaudeRuntime } from './claude-runtime'
 import { startCodexRuntime } from './codex-runtime'
+import { codexHome } from './codex-session-watcher'
+import { WindowOwnership, createDefaultOwnershipPlatform } from './window-ownership'
 import { promptHookSetupIfNeeded, configureClaudeHooks, isDisable1MContext } from './hooks-config'
 import { createLogger } from './logger'
-import type { AgentRuntime, AgentRuntimeMode } from './session-runtime'
+import { installCodexShim, powershellRunsScripts } from './codex-cli-shim'
+import type { AgentRuntime, AgentRuntimeMode, RuntimeScope } from './session-runtime'
+import type { SessionScope } from './protocol'
 
 const log = createLogger('Extension')
 
@@ -14,6 +20,61 @@ type ConfiguredRuntimeMode = AgentRuntimeMode | 'auto'
 
 let eventSource: JsonlEventSource | undefined
 let runtimes: AgentRuntime[] = []
+let ownership: WindowOwnership | undefined
+/** The scope last posted to the panel, to post only changes. */
+let postedScope = ''
+
+/** codexCandidates: the Codex threads of this workspace the Codex runtime
+ *  hasn't attached, the only ones worth a lock probe. */
+type WindowOwnershipFactory = (context: vscode.ExtensionContext, codexCandidates: () => string[]) => WindowOwnership
+
+/** The window's roots: the extension host, which runs the Claude Code and
+ *  Codex extensions' agent processes, and each integrated terminal's shell.
+ *  Read afresh every time: VS Code swaps a terminal's processId when it
+ *  relaunches the shell, without an event. A pid that doesn't resolve in time
+ *  (no process yet, or an extension terminal) is left out. */
+export async function readWindowRoots(
+  terminals: readonly { readonly processId: Thenable<number | undefined> }[],
+  timeoutMs = 1000,
+): Promise<number[]> {
+  const pids = await Promise.all(terminals.map(t => new Promise<number | undefined>(resolve => {
+    const timer = setTimeout(() => resolve(undefined), timeoutMs)
+    Promise.resolve(t.processId).then(
+      pid => { clearTimeout(timer); resolve(pid) },
+      () => { clearTimeout(timer); resolve(undefined) },
+    )
+  })))
+  return [process.pid, ...pids.filter((pid): pid is number => typeof pid === 'number' && pid > 0)]
+}
+
+function createWindowOwnership(context: vscode.ExtensionContext, codexCandidates: () => string[]): WindowOwnership {
+  const windowOwnership = new WindowOwnership({
+    platform: createDefaultOwnershipPlatform(),
+    roots: () => readWindowRoots(vscode.window.terminals),
+    claudeSessionsDir: path.join(os.homedir(), '.claude', 'sessions'),
+    codexLocksDir: path.join(codexHome(), 'thread-writer-locks'),
+    codexCandidates,
+  })
+  // Terminal changes take effect now rather than on the next poll. The state
+  // and shell integration events aren't in every supported VS Code version.
+  const refresh = (): void => { void windowOwnership.refresh() }
+  const terminalEvents = vscode.window as Partial<Record<
+    'onDidOpenTerminal' | 'onDidCloseTerminal' | 'onDidChangeTerminalState' | 'onDidChangeTerminalShellIntegration',
+    (listener: () => void) => vscode.Disposable
+  >>
+  for (const event of ['onDidOpenTerminal', 'onDidCloseTerminal', 'onDidChangeTerminalState', 'onDidChangeTerminalShellIntegration'] as const) {
+    const subscribe = terminalEvents[event]
+    if (typeof subscribe === 'function') context.subscriptions.push(subscribe.call(vscode.window, refresh))
+  }
+  return windowOwnership
+}
+
+let ownershipFactory: WindowOwnershipFactory = createWindowOwnership
+
+/** Tests replace the OS-backed ownership with one over fixture sessions. */
+export function setWindowOwnershipFactoryForTests(factory: WindowOwnershipFactory | undefined): void {
+  ownershipFactory = factory ?? createWindowOwnership
+}
 
 function readConfiguredMode(): ConfiguredRuntimeMode {
   const raw = vscode.workspace.getConfiguration('agentVisualizer').get<string>('runtime', 'auto')
@@ -28,20 +89,53 @@ interface StartRuntimesResult {
 async function startRuntimes(
   mode: ConfiguredRuntimeMode,
   context: vscode.ExtensionContext,
+  scope: RuntimeScope,
 ): Promise<StartRuntimesResult> {
   const runtimes: AgentRuntime[] = []
   const failures: AgentRuntimeMode[] = []
   if (mode === 'claude' || mode === 'auto') {
     log.info('Starting Claude runtime...')
-    try { runtimes.push(await startClaudeRuntime(context)) }
+    try { runtimes.push(await startClaudeRuntime(context, scope)) }
     catch (err) { log.error('Claude runtime failed to start:', err); failures.push('claude') }
   }
   if (mode === 'codex' || mode === 'auto') {
     log.info('Starting Codex runtime...')
-    try { runtimes.push(startCodexRuntime(context)) }
+    try { runtimes.push(startCodexRuntime(context, scope)) }
     catch (err) { log.error('Codex runtime failed to start:', err); failures.push('codex') }
   }
   return { runtimes, failures }
+}
+
+/** Plain `codex` in this window's terminals runs `codex --no-daemon`, whose
+ *  threads trace back to the terminal; daemon threads can't be tied to a
+ *  window. VS Code applies this to terminals it starts from now on (and keeps
+ *  it across restarts); terminals already open need a relaunch. */
+function applyCodexShim(context: vscode.ExtensionContext, enabled: boolean): void {
+  const collection = context.environmentVariableCollection
+  if (!collection) return
+  if (!enabled) { collection.clear(); return }
+  try {
+    const dir = installCodexShim(path.join(context.globalStorageUri.fsPath, 'codex-cli'))
+    // PowerShell's wrapper only where scripts may run (checked in the
+    // background; until then the last answer stands).
+    if (process.platform === 'win32') {
+      powershellRunsScripts(dir)
+        .then(policy => {
+          // Unknown (slow or broken host): keep the current state rather than
+          // drop every window's PowerShell wrapper.
+          if (policy !== 'unknown') installCodexShim(dir, process.platform, { powershellScripts: policy === 'allowed' })
+          else log.info('Could not tell whether PowerShell runs scripts; keeping the codex wrappers as they are')
+        })
+        .catch(err => log.warn('Could not check whether PowerShell runs scripts:', err))
+    }
+    collection.description = 'Agent Flow: `codex` runs with --no-daemon so its sessions show in this window'
+    // Also re-applied once shell integration starts, so a profile or rc file
+    // that rebuilds PATH (nvm, fnm, path_helper) can't put the real codex first.
+    collection.prepend('PATH', dir + path.delimiter, { applyAtProcessCreation: true, applyAtShellIntegration: true })
+  } catch (err) {
+    log.warn('Could not install the codex --no-daemon wrapper:', err)
+    collection.clear()
+  }
 }
 
 export async function activate(context: vscode.ExtensionContext) {
@@ -49,15 +143,25 @@ export async function activate(context: vscode.ExtensionContext) {
 
   const mode = readConfiguredMode()
   log.info(`Runtime mode: ${mode}`)
-  const { runtimes: started, failures } = await startRuntimes(mode, context)
+  // Not awaited: until the first answer every session counts as not this
+  // window's, and the change rescans the watchers.
+  const windowOwnership = ownershipFactory(context, () => runtimes.flatMap(r => r.codexCandidates?.() ?? []))
+  ownership = windowOwnership
+  const scope: RuntimeScope = { ownership: windowOwnership, onChange: () => postScope() }
+  const { runtimes: started, failures } = await startRuntimes(mode, context, scope)
   runtimes = started
+  // Subscribed after the runtimes, so their rescans run first and the posted
+  // counts are current.
+  windowOwnership.onDidChange(() => postScope())
+  windowOwnership.start()
   log.info(`Active runtimes: ${runtimes.map(r => r.mode).join(', ') || 'none'}`)
+  applyCodexShim(context, runtimes.some(r => r.mode === 'codex'))
 
   // Surface startup failures to the user — the log-only path leaves them
   // staring at a "disconnected" visualizer with no explanation.
   if (runtimes.length === 0 && failures.length > 0) {
     vscode.window.showWarningMessage(
-      `Agent Visualizer: ${failures.join(' and ')} runtime${failures.length > 1 ? 's' : ''} failed to start. See the Output panel for details.`,
+      `Agent Visualizer: ${failures.join(' and ')} runtime${failures.length > 1 ? 's' : ''} failed to start. See the extension logs (Help > Toggle Developer Tools) for details.`,
     )
   } else if (failures.length > 0) {
     log.info(`Partial startup — ${failures.join(', ')} failed but ${runtimes.map(r => r.mode).join(', ')} active`)
@@ -169,6 +273,28 @@ function replaySessions(sessionIds: string[]): void {
   }
 }
 
+/** Scope of each running runtime: Claude and Codex ownership are determined
+ *  separately, so one can be unavailable while the other works. */
+function currentScope(): SessionScope {
+  const scope: SessionScope = { hiddenDaemonCodex: 0 }
+  for (const r of runtimes) {
+    scope[r.mode] = ownership ? ownership.state(r.mode) : { status: 'unavailable', reason: 'Not started' }
+    scope.hiddenDaemonCodex += r.hiddenDaemonSessions?.() ?? 0
+  }
+  return scope
+}
+
+/** Tell a ready panel which sessions it is limited to, when that changes. */
+function postScope(force = false): void {
+  const panel = VisualizerPanel.getCurrent()
+  if (!panel || !panel.isReady) return
+  const scope = currentScope()
+  const key = JSON.stringify(scope)
+  if (!force && key === postedScope) return
+  postedScope = key
+  panel.postMessage({ type: 'config', config: { scope } })
+}
+
 function combinedConnectionStatus(): string {
   if (runtimes.length === 0) return 'disconnected'
   return runtimes.map(r => r.connectionStatus()).join(' + ')
@@ -198,6 +324,9 @@ function wirePanel(panel: VisualizerPanel): void {
         // Lets the panel show when a runtime is switched off, so a session it
         // is not watching doesn't just silently fail to appear.
         panel.postMessage({ type: 'config', config: { runtimes: runtimes.map(r => r.mode) } })
+        // Only sessions started from this window are shown; say when that
+        // can't be determined, or when Codex CLI sessions are hidden.
+        postScope(true)
         // Report current connection status and replay active sessions
         // Send session list FIRST so the webview selects a session
         // before replay events arrive (otherwise they have no selected
@@ -291,4 +420,8 @@ export function deactivate(): void {
   disconnectEventSource()
   for (const r of runtimes) r.dispose()
   runtimes = []
+  // Ends the platform helper process.
+  ownership?.dispose()
+  ownership = undefined
+  postedScope = ''
 }

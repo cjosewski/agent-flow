@@ -63,6 +63,21 @@ Open http://localhost:3000 and start a Codex or Claude Code session in the same 
 
 Agent Flow automatically configures Claude Code hooks the first time you open the panel. To manually reconfigure, run **Agent Flow: Configure Claude Code Hooks** from the Command Palette.
 
+#### Sessions from this window only
+
+In VS Code, an Agent Flow panel shows only the Claude Code and Codex sessions started from its own window:
+
+- chats in that window's Claude Code and Codex extensions
+- `claude` and `codex` CLIs running in that window's integrated terminals
+
+Sessions in the same folder from an external terminal, the Codex desktop app, or another VS Code window don't appear. Agent Flow matches each session to the process that runs it: Claude Code records its process in `~/.claude/sessions/<pid>.json`. Codex keeps a lock file in `thread-writer-locks` beneath `CODEX_HOME` open while it writes a thread. Agent Flow then checks whether that process descends from this window's extension host or from one of its terminal shells.
+
+**Codex CLI runs with `--no-daemon` in VS Code terminals.** By default the Codex CLI runs its sessions in a shared background daemon, which isn't tied to any terminal or window, so those sessions would be hidden. Agent Flow therefore puts a small `codex` wrapper first on the `PATH` of the terminals VS Code starts (for PowerShell, cmd and sh/Git Bash): plain `codex` there runs `codex --no-daemon`, so the session runs in that terminal's own process and shows in its window. The wrapper leaves commands that work with the daemon itself (`codex agents`, `queue`, `remote-control`, login and other housekeeping) alone, as well as calls where you pass `--no-daemon` or `--remote` yourself. It is removed when the extension is uninstalled, or when the runtime is set to `claude` (the next time Agent Flow starts in that workspace). Terminals that were already open when Agent Flow first set this up need a relaunch (VS Code marks them). PowerShell gets its own wrapper only when every installed PowerShell runs local scripts (checked at startup). Where the execution policy blocks scripts, PowerShell falls back to the cmd wrapper, so arguments then go through cmd's parser as with npm's `codex.cmd`: `%VAR%` is expanded and quoted `&` in a prompt can run a command. Don't pass untrusted text to `codex` from PowerShell scripts on such a machine. A daemon session that is still hidden shows as `N CODEX HIDDEN` in the panel's top bar. When you move a thread from the shared daemon to `codex --no-daemon` in this window's terminal, it can take up to about a minute to appear: Agent Flow re-checks threads held by another process only every 45–75 seconds, unless that process exits or the thread's lock file changes.
+
+While Agent Flow works out which sessions belong to the window, the top bar shows `SCOPING…`; this takes a few seconds after VS Code starts. If it can't determine this for a runtime, the top bar shows `SCOPE UNAVAILABLE` (or, for example, `CODEX SCOPE UNAVAILABLE` when only Codex is affected). New sessions of that runtime aren't shown until it can, and sessions already on the panel stay. Hover the badge for the reason; the extension logs (**Help > Toggle Developer Tools**) have details. This can happen if the process helper fails or the platform isn't supported. Supported platforms are Windows (Windows PowerShell helpers: one for the process list, and one for the Restart Manager that starts only when there is a Codex thread to check), macOS (`ps` and `lsof`), and Linux (`ps`, plus `lsof` or `/proc`).
+
+The standalone app (`npx agent-flow-app`, `pnpm run dev`) is unchanged: it shows every session in the folder it was started from.
+
 ### Runtime selection
 
 By default Agent Flow watches both Claude Code (`~/.claude/projects/`) and Codex (`~/.codex/sessions/`) concurrently in all three entry points (VS Code extension, `pnpm run dev`, `npx agent-flow-app`). Sessions are shown side-by-side and tagged by runtime. If you only use one, the other is a harmless no-op — no visible effect, no user action needed.

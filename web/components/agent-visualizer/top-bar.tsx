@@ -6,7 +6,7 @@ import { COLORS } from "@/lib/colors"
 import { formatTokens } from "@/lib/utils"
 import { agentCost } from "./canvas/draw-cost"
 import { SessionTabs } from "./session-tabs"
-import type { SessionInfo, ConnectionStatus } from "@/lib/bridge-types"
+import type { SessionInfo, ConnectionStatus, SessionScope } from "@/lib/bridge-types"
 
 // ─── Mute/Unmute SVG Icons ───────────────────────────────────────────────────
 
@@ -59,7 +59,11 @@ function ToggleButton({ active, onClick, children, style, activeColor }: {
 
 const RUNTIME_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex' }
 
-function ConnectionIndicator({ status, runtimes }: { status: ConnectionStatus; runtimes: string[] | null }) {
+function ConnectionIndicator({ status, runtimes, scope }: {
+  status: ConnectionStatus
+  runtimes: string[] | null
+  scope: SessionScope | null
+}) {
   const color = status === 'watching' ? COLORS.complete
     : status === 'connected' ? COLORS.idle : COLORS.error
   const label = status === 'watching' ? 'LIVE'
@@ -69,8 +73,16 @@ function ConnectionIndicator({ status, runtimes }: { status: ConnectionStatus; r
   const only = runtimes?.length === 1 ? runtimes[0] : null
   const title = runtimes
     ? `Watching ${runtimes.map(r => RUNTIME_NAMES[r] ?? r).join(' + ') || 'nothing'}`
-      + (only ? ' only. Check agentVisualizer.runtime, or the Output panel if a runtime failed to start.' : '')
+      + (only ? ' only. Check agentVisualizer.runtime, or the extension logs (Help > Toggle Developer Tools) if a runtime failed to start.' : '')
     : undefined
+  // Only sessions started from this VS Code window are shown, judged per
+  // runtime. Until that is known, or when it can't be, no new session of that
+  // runtime is shown rather than everyone's.
+  const states = (['claude', 'codex'] as const).flatMap(r => scope?.[r] ? [{ runtime: r, ...scope[r] }] : [])
+  const unavailable = states.filter(s => s.status === 'unavailable')
+  const pending = unavailable.length === 0 && states.some(s => s.status === 'pending')
+  const unavailableNames = unavailable.map(s => RUNTIME_NAMES[s.runtime]).join(' and ')
+  const hidden = scope?.hiddenDaemonCodex ?? 0
 
   return (
     <span className="flex items-center gap-1.5" title={title}>
@@ -80,6 +92,33 @@ function ConnectionIndicator({ status, runtimes }: { status: ConnectionStatus; r
       />
       {label}
       {only && <span style={{ color: COLORS.idle }}>{only.toUpperCase()} ONLY</span>}
+      {pending && (
+        <span
+          style={{ opacity: 0.7 }}
+          title="Finding which sessions were started from this VS Code window. They appear here once that is known."
+        >
+          SCOPING…
+        </span>
+      )}
+      {unavailable.length > 0 && (
+        <span
+          style={{ color: COLORS.error }}
+          title={`Can't tell which ${unavailableNames} sessions were started from this VS Code window`
+            + ` (${unavailable.map(s => `${RUNTIME_NAMES[s.runtime]}: ${s.reason ?? 'unknown error'}`).join('; ')}).`
+            + ` New ${unavailableNames} sessions aren't shown until it can; sessions already shown stay.`
+            + ' Check the extension logs (Help > Toggle Developer Tools).'}
+        >
+          {unavailable.length === states.length ? 'SCOPE UNAVAILABLE' : `${unavailable.map(s => s.runtime.toUpperCase()).join(' + ')} SCOPE UNAVAILABLE`}
+        </span>
+      )}
+      {hidden > 0 && (
+        <span
+          style={{ color: COLORS.idle }}
+          title={`${hidden} Codex CLI session${hidden === 1 ? '' : 's'} in this workspace ${hidden === 1 ? 'uses' : 'use'} the shared Codex daemon and can't be tied to this window. In terminals Agent Flow set up, \`codex\` already runs with --no-daemon: relaunch a terminal opened before that (or run \`codex --no-daemon\`) to show ${hidden === 1 ? 'it' : 'them'} here.`}
+        >
+          {hidden} CODEX HIDDEN
+        </span>
+      )}
     </span>
   )
 }
@@ -97,6 +136,7 @@ export interface TopBarProps {
   isVSCode: boolean
   connectionStatus: ConnectionStatus
   runtimes: string[] | null
+  scope: SessionScope | null
   // Stats
   agentCount: number
   totalTokens: number
@@ -114,7 +154,7 @@ export interface TopBarProps {
 export const TopBar = memo(function TopBar({
   sessions, selectedSessionId, sessionsWithActivity,
   onSelectSession, onCloseSession,
-  isVSCode, connectionStatus, runtimes,
+  isVSCode, connectionStatus, runtimes, scope,
   agentCount, totalTokens,
   showFileAttention, showTranscript, showCostOverlay, showTimeline, isMuted,
   onTogglePanel, onToggleTimeline, onToggleMute,
@@ -139,7 +179,7 @@ export const TopBar = memo(function TopBar({
 
       {/* Right-side info/controls */}
       <div className="flex items-center gap-4 flex-shrink-0" style={{ color: COLORS.textMuted }}>
-        {isVSCode && <ConnectionIndicator status={connectionStatus} runtimes={runtimes} />}
+        {isVSCode && <ConnectionIndicator status={connectionStatus} runtimes={runtimes} scope={scope} />}
         <span>{agentCount} agents</span>
         <span>
           {formatTokens(totalTokens)} tokens

@@ -58,6 +58,27 @@ export interface VisualizerConfig {
   disable1MContext: boolean
   /** Runtimes the extension is watching (agentVisualizer.runtime). */
   runtimes: Array<'claude' | 'codex'>
+  /** The panel shows only sessions started from its VS Code window. */
+  scope: SessionScope
+}
+
+/** Whether a runtime's sessions of this window could be told apart from
+ *  everyone else's. */
+export interface SessionScopeState {
+  /** 'pending' until the first check, 'unavailable' when it can't be done:
+   *  then no new session of that runtime is shown (shown ones stay). */
+  status: 'pending' | 'ok' | 'unavailable'
+  /** Why the status is 'unavailable'. */
+  reason?: string
+}
+
+/** Per running runtime; a runtime that isn't running has no entry. */
+export interface SessionScope {
+  claude?: SessionScopeState
+  codex?: SessionScopeState
+  /** Codex CLI sessions in this workspace hidden because the shared Codex
+   *  daemon runs them (started without --no-daemon). */
+  hiddenDaemonCodex: number
 }
 
 // ─── Webview → Extension Messages ────────────────────────────────────────────

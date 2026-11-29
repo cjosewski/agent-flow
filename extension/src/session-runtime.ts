@@ -14,8 +14,16 @@ import type { AgentEvent, SessionInfo } from './protocol'
 import { VisualizerPanel } from './webview-provider'
 import { SESSION_ID_DISPLAY, STATUS_MESSAGE_DURATION_MS } from './constants'
 import type { TypedDisposable, TypedEvent } from './typed-event-emitter'
+import type { WindowOwnership } from './window-ownership'
 
 export type AgentRuntimeMode = 'claude' | 'codex'
+
+/** Limits a runtime to the sessions started from this VS Code window. */
+export interface RuntimeScope {
+  ownership: WindowOwnership
+  /** Something the panel's scope notice reports may have changed. */
+  onChange: () => void
+}
 
 export interface SessionLifecycleEvent {
   type: 'started' | 'ended' | 'updated'
@@ -44,6 +52,12 @@ export interface AgentRuntime {
   readonly watcher: AgentSessionWatcher
   /** Human-readable connection status for the webview. May change over time. */
   connectionStatus(): string
+  /** Sessions of this workspace hidden because the shared Codex CLI daemon
+   *  writes them, so they can't be tied to this window. */
+  hiddenDaemonSessions?(): number
+  /** Codex threads of this workspace not attached yet, whose locks the window
+   *  ownership probes. */
+  codexCandidates?(): string[]
   dispose(): void
 }
 
