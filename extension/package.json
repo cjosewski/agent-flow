@@ -61,7 +61,7 @@
             "Watch only Codex sessions"
           ],
           "default": "auto",
-          "description": "Which agent runtime(s) to watch. In auto mode, runtimes you don't use are harmless no-ops (no session directory = nothing to scan)."
+          "description": "Which agent runtime(s) to watch. In auto mode, runtimes you don't use are harmless no-ops (no session directory = nothing to scan). Choosing claude or codex hides the other runtime's sessions entirely. Takes effect after a window reload."
         },
         "agentVisualizer.devServerPort": {
           "type": "number",

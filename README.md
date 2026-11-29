@@ -72,7 +72,7 @@ To restrict to one runtime:
 - **VS Code extension:** set `agentVisualizer.runtime` to `"auto"` / `"claude"` / `"codex"` in your settings
 - **`pnpm run dev` and `npx agent-flow-app`:** set the `AGENT_FLOW_RUNTIME` environment variable to `claude` or `codex` (defaults to watching both)
 
-On macOS and Linux, launch the standalone dashboard from your project with `AGENT_FLOW_RUNTIME=codex npx agent-flow-app`. In Windows PowerShell, set `$env:AGENT_FLOW_RUNTIME = 'codex'` and run `npx agent-flow-app`. For a source build, run `pnpm run build:app` in this repository and invoke `node /path/to/agent-flow/app/dist/app.js` from the project you want to watch.
+Run `npx agent-flow-app` from your project to watch both runtimes. To watch only Codex on macOS and Linux, launch it with `AGENT_FLOW_RUNTIME=codex npx agent-flow-app`. In Windows PowerShell, `$env:AGENT_FLOW_RUNTIME = 'codex'` lasts for the rest of that shell session and hides Claude Code sessions from every later launch there; clear it with `Remove-Item Env:AGENT_FLOW_RUNTIME`. For a source build, run `pnpm run build:app` in this repository and invoke `node /path/to/agent-flow/app/dist/app.js` from the project you want to watch.
 
 Agent Flow reads `sessions` beneath `CODEX_HOME`, which defaults to `.codex` in your home directory. When Codex runs in WSL, a remote SSH session, or a container, run the dashboard or the VS Code workspace extension in that same environment so it can read the rollout files and resolve workspace paths. Shell call details include the command, working directory, output preview, and exit code when Codex records one.
 

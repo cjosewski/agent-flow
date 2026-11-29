@@ -56,6 +56,8 @@ export interface VisualizerConfig {
   autoPlay: boolean
   showMockData: boolean
   disable1MContext: boolean
+  /** Runtimes the extension is watching (agentVisualizer.runtime). */
+  runtimes: Array<'claude' | 'codex'>
 }
 
 // ─── Webview → Extension Messages ────────────────────────────────────────────

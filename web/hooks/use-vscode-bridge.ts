@@ -15,6 +15,8 @@ interface BridgeHookResult {
   useMockData: boolean
   /** Whether CLAUDE_CODE_DISABLE_1M_CONTEXT=1 is set — caps context window to 200k */
   disable1MContext: boolean
+  /** Runtimes the extension watches, or null until it reports them. */
+  runtimes: string[] | null
   /** Open a file in the VS Code editor */
   bridgeOpenFile: (filePath: string, line?: number) => void
   /** Known sessions from the extension */
@@ -50,6 +52,7 @@ export function useVSCodeBridge(): BridgeHookResult {
     process.env.NEXT_PUBLIC_DEMO !== '0'
   )
   const [disable1MContext, setDisable1MContext] = useState(false)
+  const [runtimes, setRuntimes] = useState<string[] | null>(null)
   const pendingEventsRef = useRef<SimulationEvent[]>([])
   const [, setEventVersion] = useState(0) // trigger re-render on new events
 
@@ -170,6 +173,7 @@ export function useVSCodeBridge(): BridgeHookResult {
     const unsubConfig = bridge.onConfig((config) => {
       if (config.showMockData !== undefined) { setUseMockData(config.showMockData) }
       if (config.disable1MContext !== undefined) { setDisable1MContext(config.disable1MContext) }
+      if (config.runtimes !== undefined) { setRuntimes(config.runtimes) }
     })
 
     // Session lifecycle tracking
@@ -319,6 +323,7 @@ export function useVSCodeBridge(): BridgeHookResult {
     consumeEvents,
     useMockData,
     disable1MContext,
+    runtimes,
     bridgeOpenFile,
     sessions,
     selectedSessionId,

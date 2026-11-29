@@ -42,6 +42,12 @@ interface WatchedCodexSession {
   fileWatcher: fs.FSWatcher | null
   pollTimer: NodeJS.Timeout | null
   inactivityTimer: NodeJS.Timeout | null
+  /** Ends the tab once the rollout has been quiet for the idle timeout. */
+  endTimer: NodeJS.Timeout | null
+  /** The tab's lifecycle, which is separate from the parser's turn state: a
+   *  finished turn must not end the tab, or every turn would re-announce it
+   *  and pull the panel away from the session the user is watching. */
+  ended: boolean
   fileSize: number
   observedSize: number
   sessionStartTime: number
@@ -202,25 +208,29 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
   /** Workspace path used as a cwd filter — Codex sessions are attached only if
    *  their session_meta.cwd matches this path (or is under it). Pass null/undefined
    *  to attach to any Codex session (useful when no workspace is open). */
-  constructor(private readonly workspace?: string | null, private readonly root = sessionsRoot()) {}
+  constructor(
+    private readonly workspace?: string | null,
+    private readonly root = sessionsRoot(),
+    private readonly inactivityMs = INACTIVITY_TIMEOUT_MS,
+  ) {}
 
   isActive(): boolean {
     for (const s of this.sessions.values()) {
-      if (s.sessionDetected && !s.rolloutState.completed) return true
+      if (s.sessionDetected && !s.ended) return true
     }
     return false
   }
 
   isSessionActive(sessionId: string): boolean {
     const s = this.sessions.get(sessionId)
-    return !!s && s.sessionDetected && !s.rolloutState.completed
+    return !!s && s.sessionDetected && !s.ended
   }
 
   getActiveSessions(): SessionInfo[] {
     return Array.from(this.sessions.values()).map(s => ({
       id: s.sessionId,
       label: s.label,
-      status: s.rolloutState.completed ? 'completed' : 'active',
+      status: s.ended ? 'completed' : 'active',
       startTime: s.sessionStartTime,
       lastActivityTime: s.lastActivityTime,
     }))
@@ -406,8 +416,15 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
         s.label = newLabel
         this._onSessionLifecycle.fire({ type: 'updated', sessionId, label: newLabel })
       },
+      // Turn boundaries. Like the Claude watcher, the tab is announced once on
+      // attach, ended after the idle timeout, and re-announced only when an
+      // ended session resumes.
       setActive: active => {
-        this._onSessionLifecycle.fire({ type: active ? 'started' : 'ended', sessionId, label: session.label })
+        if (!active) { this.scheduleEnd(session); return }
+        if (session.endTimer) { clearTimeout(session.endTimer); session.endTimer = null }
+        if (!session.ended) return
+        session.ended = false
+        this._onSessionLifecycle.fire({ type: 'started', sessionId, label: session.label })
       },
     }, startTime)
 
@@ -417,6 +434,8 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
       fileWatcher: null,
       pollTimer: null,
       inactivityTimer: null,
+      endTimer: null,
+      ended: false,
       fileSize: 0,
       observedSize: 0,
       sessionStartTime: startTime,
@@ -474,7 +493,21 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     if (!session) return
     session.inactivityTimer = setTimeout(() => {
       session.parser.complete(session.rolloutState)
-    }, INACTIVITY_TIMEOUT_MS)
+      // Already idle for the full timeout: end now rather than wait again.
+      this.endSession(session)
+    }, this.inactivityMs)
+  }
+
+  private scheduleEnd(session: WatchedCodexSession): void {
+    if (session.endTimer) clearTimeout(session.endTimer)
+    session.endTimer = setTimeout(() => this.endSession(session), this.inactivityMs)
+  }
+
+  private endSession(session: WatchedCodexSession): void {
+    if (session.endTimer) { clearTimeout(session.endTimer); session.endTimer = null }
+    if (session.ended || this.sessions.get(session.sessionId) !== session) return
+    session.ended = true
+    this._onSessionLifecycle.fire({ type: 'ended', sessionId: session.sessionId, label: session.label })
   }
 
   dispose(): void {
@@ -488,6 +521,7 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
       s.fileWatcher?.close()
       if (s.pollTimer) clearInterval(s.pollTimer)
       if (s.inactivityTimer) clearTimeout(s.inactivityTimer)
+      if (s.endTimer) clearTimeout(s.endTimer)
     }
     this.sessions.clear()
     this.examined.clear()

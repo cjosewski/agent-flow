@@ -57,19 +57,29 @@ function ToggleButton({ active, onClick, children, style, activeColor }: {
 
 // ─── Connection Status Indicator ────────────────────────────────────────────
 
-function ConnectionIndicator({ status }: { status: ConnectionStatus }) {
+const RUNTIME_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex' }
+
+function ConnectionIndicator({ status, runtimes }: { status: ConnectionStatus; runtimes: string[] | null }) {
   const color = status === 'watching' ? COLORS.complete
     : status === 'connected' ? COLORS.idle : COLORS.error
   const label = status === 'watching' ? 'LIVE'
     : status === 'connected' ? 'CONNECTED' : 'OFFLINE'
+  // With agentVisualizer.runtime set to one runtime, sessions of the other are
+  // never shown. Say so, rather than leave them silently missing.
+  const only = runtimes?.length === 1 ? runtimes[0] : null
+  const title = runtimes
+    ? `Watching ${runtimes.map(r => RUNTIME_NAMES[r] ?? r).join(' + ') || 'nothing'}`
+      + (only ? ' only. Check agentVisualizer.runtime, or the Output panel if a runtime failed to start.' : '')
+    : undefined
 
   return (
-    <span className="flex items-center gap-1.5">
+    <span className="flex items-center gap-1.5" title={title}>
       <span
         className="w-1.5 h-1.5 rounded-full"
         style={{ background: color, boxShadow: `0 0 4px ${color}` }}
       />
       {label}
+      {only && <span style={{ color: COLORS.idle }}>{only.toUpperCase()} ONLY</span>}
     </span>
   )
 }
@@ -86,6 +96,7 @@ export interface TopBarProps {
   // Connection
   isVSCode: boolean
   connectionStatus: ConnectionStatus
+  runtimes: string[] | null
   // Stats
   agentCount: number
   totalTokens: number
@@ -103,7 +114,7 @@ export interface TopBarProps {
 export const TopBar = memo(function TopBar({
   sessions, selectedSessionId, sessionsWithActivity,
   onSelectSession, onCloseSession,
-  isVSCode, connectionStatus,
+  isVSCode, connectionStatus, runtimes,
   agentCount, totalTokens,
   showFileAttention, showTranscript, showCostOverlay, showTimeline, isMuted,
   onTogglePanel, onToggleTimeline, onToggleMute,
@@ -128,7 +139,7 @@ export const TopBar = memo(function TopBar({
 
       {/* Right-side info/controls */}
       <div className="flex items-center gap-4 flex-shrink-0" style={{ color: COLORS.textMuted }}>
-        {isVSCode && <ConnectionIndicator status={connectionStatus} />}
+        {isVSCode && <ConnectionIndicator status={connectionStatus} runtimes={runtimes} />}
         <span>{agentCount} agents</span>
         <span>
           {formatTokens(totalTokens)} tokens

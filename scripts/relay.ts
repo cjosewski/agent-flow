@@ -509,15 +509,12 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
         sendSSE(res, { type: 'session-list', sessions: sessionList })
       }
 
-      // Replay buffered events for the most recent active session
-      const sorted = [...sessionList].sort((a, b) => {
-        const aActive = a.status === 'active' ? 1 : 0
-        const bActive = b.status === 'active' ? 1 : 0
-        if (aActive !== bActive) return bActive - aActive
-        return b.lastActivityTime - a.lastActivityTime
-      })
-      if (sorted.length > 0) {
-        const buffered = eventBuffer.get(sorted[0].id)
+      // Replay every buffered session, not only the top one: a Codex session
+      // between turns can rank first, and it has no buffer (it replays from its
+      // rollout below), which left the Claude tabs empty. The client keeps
+      // events per session, so each tab gets its own history.
+      for (const session of sessionList) {
+        const buffered = eventBuffer.get(session.id)
         if (buffered) {
           sendSSE(res, { type: 'agent-event-batch', events: buffered })
         }

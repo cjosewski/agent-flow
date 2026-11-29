@@ -433,6 +433,7 @@ export function AgentVisualizer() {
         onCloseSession={handleCloseSession}
         isVSCode={bridge.isVSCode}
         connectionStatus={bridge.connectionStatus}
+        runtimes={bridge.runtimes}
         agentCount={agents.size}
         totalTokens={totalTokens}
         showFileAttention={showFileAttention}

@@ -63,6 +63,19 @@ export async function activate(context: vscode.ExtensionContext) {
     log.info(`Partial startup — ${failures.join(', ')} failed but ${runtimes.map(r => r.mode).join(', ')} active`)
   }
 
+  // Runtimes start once per activation, so a changed setting needs a reload.
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration(async (e) => {
+      if (!e.affectsConfiguration('agentVisualizer.runtime')) { return }
+      const choice = await vscode.window.showInformationMessage(
+        'Agent Visualizer: reload the window to apply the new runtime setting.', 'Reload Window',
+      )
+      if (choice === 'Reload Window') {
+        vscode.commands.executeCommand('workbench.action.reloadWindow')
+      }
+    }),
+  )
+
   // ─── Commands ──────────────────────────────────────────────────────────────
 
   context.subscriptions.push(
@@ -182,6 +195,9 @@ function wirePanel(panel: VisualizerPanel): void {
         if (isDisable1MContext()) {
           panel.postMessage({ type: 'config', config: { disable1MContext: true } })
         }
+        // Lets the panel show when a runtime is switched off, so a session it
+        // is not watching doesn't just silently fail to appear.
+        panel.postMessage({ type: 'config', config: { runtimes: runtimes.map(r => r.mode) } })
         // Report current connection status and replay active sessions
         // Send session list FIRST so the webview selects a session
         // before replay events arrive (otherwise they have no selected

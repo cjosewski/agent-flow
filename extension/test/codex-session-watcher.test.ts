@@ -100,7 +100,7 @@ it('discovers older rollouts resumed before and after startup without opening id
   assert.deepEqual(ids, ['rollout-early', 'rollout-late'])
 })
 
-it('replays a late panel, preserves a partial live call, and ends and resumes the same Codex tab', async t => {
+it('replays a late panel, preserves a partial live call, and keeps the same Codex tab across turns', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-codex-'))
   const dir = path.join(root, ...new Date().toISOString().slice(0, 10).split('-'))
   fs.mkdirSync(dir, { recursive: true })
@@ -140,21 +140,80 @@ it('replays a late panel, preserves a partial live call, and ends and resumes th
   assert.deepEqual(lifecycle, ['started', 'updated'])
 
   const changed = new EventEmitter()
-  watcher.onSessionLifecycle(e => changed.emit(e.type))
+  watcher.onEvent(e => changed.emit(e.type))
   const waitFor = (type: string) => once(changed, type, { signal: AbortSignal.timeout(5000) })
-  const ended = waitFor('ended')
+  const turnDone = waitFor('agent_complete')
   fs.appendFileSync(name(id), Buffer.concat([bytes.subarray(split), Buffer.from(event('task_complete', { turn_id: 'one' }))]))
-  await ended
+  await turnDone
   assert.deepEqual(events.filter(e => e.type === 'tool_call_end').map(e => e.payload.result), ['résumé'])
-  assert.equal(watcher.isActive(), false)
+  // A finished turn is not the end of the session: the tab stays open.
+  assert.ok(watcher.isSessionActive(id))
   const closedReplay: AgentEvent[] = []
   watcher.replaySessionStart([id], e => closedReplay.push(e))
   assert.equal(closedReplay.at(-1)?.type, 'agent_complete')
-  assert.equal(lifecycle.at(-1), 'ended')
 
-  const resumed = waitFor('started')
+  const resumed = waitFor('agent_spawn')
   fs.appendFileSync(name(id), event('task_started', { turn_id: 'two' }) + event('turn_aborted', { turn_id: 'one' }))
   await resumed
   assert.ok(watcher.isSessionActive(id))
   assert.equal(events.filter(e => e.type === 'agent_spawn' && e.payload.isMain).length, 2)
+  // Turn boundaries never re-announce the tab, so it cannot take the panel's
+  // selection from a Claude session in the same window.
+  assert.deepEqual(lifecycle, ['started', 'updated'])
+})
+
+it('announces a multi-turn rollout once and keeps it open through a live turn', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-codex-turns-'))
+  const dir = path.join(root, ...new Date().toISOString().slice(0, 10).split('-'))
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, 'rollout-turns.jsonl')
+  const turn = (n: number) => event('task_started', { turn_id: `t${n}` }) + event('task_complete', { turn_id: `t${n}` })
+  fs.writeFileSync(file, record('session_meta', { cwd: root }) + turn(1) + turn(2) + turn(3))
+  // Default idle timeout (minutes): nothing here may end the tab.
+  const watcher = new CodexSessionWatcher(root, root)
+  t.after(() => { watcher.dispose(); fs.rmSync(root, { recursive: true, force: true }) })
+  const lifecycle: string[] = []
+  watcher.onSessionLifecycle(e => lifecycle.push(e.type))
+  watcher.start()
+  // Three historical turns drained on attach: one announcement, no end.
+  assert.deepEqual(lifecycle, ['started'])
+  assert.equal(watcher.getActiveSessions()[0]?.status, 'active')
+
+  // A live turn while the tab is open is not a new session either.
+  const events = new EventEmitter()
+  watcher.onEvent(e => events.emit(e.type))
+  const turnDone = once(events, 'agent_complete', { signal: AbortSignal.timeout(10_000) })
+  fs.appendFileSync(file, turn(4))
+  await turnDone
+  assert.deepEqual(lifecycle, ['started'])
+  assert.ok(watcher.isSessionActive('rollout-turns'))
+})
+
+it('ends a Codex tab after the idle timeout and re-announces it on resume', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-codex-idle-'))
+  const dir = path.join(root, ...new Date().toISOString().slice(0, 10).split('-'))
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, 'rollout-idle.jsonl')
+  fs.writeFileSync(file, record('session_meta', { cwd: root })
+    + event('task_started', { turn_id: 't1' }) + event('task_complete', { turn_id: 't1' }))
+  // The end timer starts when the finished turn is drained on attach; nothing
+  // is appended until it has fired, so the order below does not depend on timing.
+  const watcher = new CodexSessionWatcher(root, root, 200)
+  t.after(() => { watcher.dispose(); fs.rmSync(root, { recursive: true, force: true }) })
+  const lifecycle: string[] = []
+  const changed = new EventEmitter()
+  watcher.onSessionLifecycle(e => { lifecycle.push(e.type); changed.emit(e.type) })
+  const waitFor = (type: string) => once(changed, type, { signal: AbortSignal.timeout(10_000) })
+  const ended = waitFor('ended')
+  watcher.start()
+  await ended
+  assert.deepEqual(lifecycle, ['started', 'ended'])
+  assert.equal(watcher.isActive(), false)
+  assert.equal(watcher.getActiveSessions()[0]?.status, 'completed')
+
+  const resumed = waitFor('started')
+  fs.appendFileSync(file, event('task_started', { turn_id: 't2' }))
+  await resumed
+  assert.deepEqual(lifecycle, ['started', 'ended', 'started'])
+  assert.ok(watcher.isSessionActive('rollout-idle'))
 })
