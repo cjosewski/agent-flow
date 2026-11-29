@@ -36,7 +36,7 @@ Running many sessions at once? Agent Flow pairs with [Ravenry](https://patoles.g
 npx agent-flow-app
 ```
 
-This starts the visualizer in your browser. Start a Claude Code session in another terminal — events will stream in real-time.
+Run this command from the workspace you use in Codex or Claude Code. Open or resume a session in that workspace to see its activity in the browser.
 
 Options:
 - `--port <number>` — change the server port (default: 3001)
@@ -53,7 +53,7 @@ pnpm run setup      # configure Claude Code hooks (one-time)
 pnpm run dev        # start the web app + event relay
 ```
 
-Open http://localhost:3000 and start a Claude Code session in another terminal — events will stream to the browser in real-time.
+Open http://localhost:3000 and start a Codex or Claude Code session in the same workspace. Codex reads directly from local rollout files. The hook setup step applies only to Claude Code.
 
 ### VS Code Extension
 
@@ -72,7 +72,9 @@ To restrict to one runtime:
 - **VS Code extension:** set `agentVisualizer.runtime` to `"auto"` / `"claude"` / `"codex"` in your settings
 - **`pnpm run dev` and `npx agent-flow-app`:** set the `AGENT_FLOW_RUNTIME` environment variable to `claude` or `codex` (defaults to watching both)
 
-For non-default Codex installs, set the `CODEX_HOME` environment variable.
+On macOS and Linux, launch the standalone dashboard from your project with `AGENT_FLOW_RUNTIME=codex npx agent-flow-app`. In Windows PowerShell, set `$env:AGENT_FLOW_RUNTIME = 'codex'` and run `npx agent-flow-app`. For a source build, run `pnpm run build:app` in this repository and invoke `node /path/to/agent-flow/app/dist/app.js` from the project you want to watch.
+
+Agent Flow reads `sessions` beneath `CODEX_HOME`, which defaults to `.codex` in your home directory. When Codex runs in WSL, a remote SSH session, or a container, run the dashboard or the VS Code workspace extension in that same environment so it can read the rollout files and resolve workspace paths. Shell call details include the command, working directory, output preview, and exit code when Codex records one.
 
 ### JSONL Event Log
 
@@ -107,9 +109,8 @@ You can also point Agent Flow at a JSONL event log file:
 
 ## Requirements
 
-- [Node.js](https://nodejs.org/) 20+ (LTS recommended)
-- [pnpm](https://pnpm.io/)
-- Claude Code CLI
+- For source builds, use Node.js 20.19+ on the 20.x line or Node.js 22.12+ and pnpm. [Node.js](https://nodejs.org/) · [pnpm](https://pnpm.io/)
+- Codex or Claude Code running in the workspace you want to visualize
 - For the VS Code extension: a VSCode-compatible IDE 1.85+ (e.g. [VS Code](https://code.visualstudio.com/), [Cursor](https://cursor.sh/), [Windsurf](https://windsurf.com/))
 
 ## Development
@@ -120,7 +121,7 @@ pnpm run setup      # configure Claude Code hooks (one-time)
 pnpm run dev        # start dev server + event relay
 ```
 
-`pnpm run dev` starts both the Next.js dev server and an event relay that receives Claude Code events and streams them to the browser via SSE.
+`pnpm run dev` starts the Next.js dev server and streams Codex and Claude Code events to the browser.
 
 Other scripts:
 

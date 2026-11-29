@@ -20,13 +20,13 @@ interface ToolDetailPopupProps {
 }
 
 export function ToolDetailPopup({ tool, position, onClose }: ToolDetailPopupProps) {
-  const stateColor = tool.state === 'running' ? COLORS.tool_calling : COLORS.complete
+  const stateColor = { running: COLORS.tool_calling, complete: COLORS.complete, error: COLORS.error }[tool.state]
 
   return (
     <DetailPopup position={position} width={POPUP.tool.width} estimatedHeight={POPUP.tool.estimatedHeight} onClose={onClose}>
       <PanelHeader onClose={onClose}>
         <span className="text-[9px]" style={{ color: stateColor }}>
-          {tool.state === 'running' ? '⚙' : '✓'}
+          {{ running: '⚙', complete: '✓', error: '×' }[tool.state]}
         </span>
         <span className="text-[11px] font-mono font-semibold" style={{ color: COLORS.tool_calling }}>
           {tool.toolName}
@@ -53,11 +53,11 @@ export function ToolDetailPopup({ tool, position, onClose }: ToolDetailPopupProp
       {/* Result */}
       {tool.result && (
         <div
-          className="mt-2 rounded px-2 py-1 text-[9px] font-mono"
+          className="mt-2 whitespace-pre-wrap break-words rounded px-2 py-1 text-[9px] font-mono"
           style={{
             background: COLORS.resultBg,
             border: `1px solid ${COLORS.resultBorder}`,
-            color: COLORS.complete + '90',
+            color: stateColor + '90',
           }}
         >
           <span className="opacity-50 mr-1">Result:</span>

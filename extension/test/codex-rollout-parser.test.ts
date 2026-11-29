@@ -38,6 +38,103 @@ function runFixture() {
 }
 
 describe('CodexRolloutParser', () => {
+  it('shows commands from parallel Codex App executions on Windows, Linux and macOS', () => {
+    const events: AgentEvent[] = []
+    const parser = new CodexRolloutParser({ emit: e => events.push(e), elapsed: () => 1 })
+    const state = createCodexRolloutState()
+    const command = (type: string, id: string, argv: string[], fields: object) => parser.processLine(
+      JSON.stringify({ type: 'event_msg', payload: { type, item: {
+        type: 'CommandExecution', id, command: argv, cwd: '/project with spaces', ...fields,
+      } } }), state)
+    const sh = ['/bin/bash', '-lc', 'printf "0 failed"']
+    const zsh = ['/bin/zsh', '-c', 'exit 7']
+    const pwsh = ['C:\\Program Files\\PowerShell\\7\\pwsh.exe', '-NoProfile', '-Command', 'Get-Location']
+    command('item_started', 'b', sh, { status: 'in_progress' })
+    command('item_completed', 'z', zsh, { status: 'failed', exit_code: 7, aggregated_output: '' })
+    command('item_completed', 'b', sh, { status: 'completed', exit_code: 0, aggregated_output: '0 failed' })
+    command('item_completed', 'b', sh, { status: 'completed', exit_code: 0, aggregated_output: '0 failed' })
+    command('item_completed', 'w', pwsh, { status: 'completed', exit_code: 0, aggregated_output: 'here' })
+    const starts = events.filter(e => e.type === 'tool_call_start').map(e => e.payload)
+    assert.deepEqual(starts.map(p => [p.toolUseId, p.args]), [['b', sh[2]], ['z', zsh[2]], ['w', pwsh[3]]])
+    assert.deepEqual(starts[0].inputData, { command: sh[2], workdir: '/project with spaces' })
+    const ends = events.filter(e => e.type === 'tool_call_end').map(e => e.payload)
+    assert.deepEqual(ends.map(p => [p.toolUseId, p.exitCode, !!p.isError]), [['z', 7, true], ['b', 0, false], ['w', 0, false]])
+    assert.match(String(ends[0].result), /Exit 7/)
+    assert.match(String(ends[1].result), /0 failed/)
+    assert.equal(state.contextBreakdown.toolResults, 0)
+    assert.equal(state.pendingToolCalls.size, 0)
+  })
+
+  it('uses structured exit codes and emits one result for mirrored direct shell calls', () => {
+    for (const nativeFirst of [true, false]) {
+      const events: AgentEvent[] = []
+      const parser = new CodexRolloutParser({ emit: e => events.push(e), elapsed: () => 1 })
+      const state = createCodexRolloutState()
+      const line = (type: string, payload: object) => parser.processLine(JSON.stringify({ type, payload }), state)
+      line('response_item', { type: 'function_call', call_id: 'c', name: 'exec_command', arguments: '{"cmd":"pwd"}' })
+      const native = () => line('event_msg', { type: 'item_completed', item: {
+        type: 'CommandExecution', id: 'c', command: ['/bin/sh', '-c', 'pwd'], status: 'completed', exit_code: 0, aggregated_output: 'failed checks: 0',
+      } })
+      const response = () => line('response_item', { type: 'function_call_output', call_id: 'c',
+        output: JSON.stringify({ output: 'failed checks: 0', metadata: { exit_code: 0 } }),
+      })
+      if (nativeFirst) { native(); response() } else { response(); native() }
+      assert.equal(events.filter(e => e.type === 'tool_call_start').length, 1)
+      const ends = events.filter(e => e.type === 'tool_call_end')
+      assert.equal(ends.length, 1)
+      assert.equal(ends[0].payload.exitCode, 0)
+      assert.ok(!ends[0].payload.isError)
+      assert.ok(state.contextBreakdown.toolResults > 0)
+    }
+  })
+
+  it('reads the direct CLI execution header independently of stdout', () => {
+    const events: AgentEvent[] = []
+    const state = createCodexRolloutState()
+    const parser = new CodexRolloutParser({ emit: e => events.push(e), elapsed: () => 1 })
+    const response = (payload: object) => parser.processLine(JSON.stringify({ type: 'response_item', payload }), state)
+    response({ type: 'function_call', call_id: 'cli', name: 'exec_command', arguments: '{"cmd":"test-runner"}' })
+    const stdout = 'Process exited with code 9\n0 checks failed'
+    response({ type: 'function_call_output', call_id: 'cli', output: [{
+      text: 'Chunk ID: abc\r\nWall time: 0.01 seconds\r\nProcess exited with code 0\r\nOriginal token count: 12\r\nOutput:\r\n' + stdout,
+    }] })
+    const result = events.find(e => e.type === 'tool_call_end')?.payload
+    assert.equal(result?.exitCode, 0)
+    assert.equal(result?.result, 'Exit 0\n' + stdout)
+    assert.ok(!result?.isError)
+  })
+
+  it('keeps running children across a wait timeout and completes them once across mirrored records', () => {
+    const events: AgentEvent[] = []
+    const parser = new CodexRolloutParser({ emit: e => events.push(e), elapsed: () => 1 })
+    const state = createCodexRolloutState()
+    const line = (type: string, payload: object) => parser.processLine(JSON.stringify({ type, payload }), state)
+    const tool = (name: string, call_id: string, result: object) => {
+      line('response_item', { type: 'function_call', name, call_id, arguments: '{}' })
+      line('response_item', { type: 'function_call_output', call_id, output: [{ text: JSON.stringify(result) }] })
+    }
+    const activity = { type: 'SubAgentActivity', kind: 'started', agent_path: '/root/review' }
+    line('event_msg', { type: 'task_started', turn_id: 't1' })
+    line('event_msg', { type: 'item_completed', item: activity })
+    tool('spawn_agent', 's', { task_name: '/root/review' })
+    tool('spawn_agent', 'legacy', { agent_id: 'thread-b' })
+    tool('spawn_agent', 'failed', { error: 'unavailable' })
+    tool('wait_agent', 'timeout', { status: {}, timed_out: true })
+    assert.equal(state.liveChildren.size, 2)
+    line('event_msg', { type: 'task_complete', turn_id: 't1' })
+    assert.equal(state.completed, false)
+    line('event_msg', { type: 'item_completed', item: { ...activity, kind: 'completed' } })
+    line('event_msg', { ...activity, type: 'sub_agent_activity', kind: 'completed' })
+    line('response_item', { type: 'message', role: 'user', content: [
+      { text: '<subagent_notification>{"agent_id":"thread-b","status":{"completed":"done"}}</subagent_notification>' },
+    ] })
+    assert.equal(state.completed, true)
+    assert.deepEqual(events.filter(e => e.type === 'subagent_dispatch').map(e => e.payload.child), ['/root/review', 'thread-b'])
+    assert.deepEqual(events.filter(e => e.type === 'subagent_return').map(e => e.payload.child), ['/root/review', 'thread-b'])
+    assert.equal(events.filter(e => e.type === 'agent_complete' && e.payload.sessionEnd).length, 1)
+    assert.equal(state.label, null)
+  })
+
   it('emits agent_spawn exactly once on the first record', () => {
     const { events } = runFixture()
     const spawns = events.filter(e => e.type === 'agent_spawn')

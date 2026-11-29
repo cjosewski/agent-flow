@@ -17,8 +17,7 @@ const args = parseArgs(process.argv.slice(2))
 
 console.log('Agent Flow\n')
 
-// Ensure hooks are configured
-ensureSetup()
+if (process.env.AGENT_FLOW_RUNTIME !== 'codex') ensureSetup()
 
 // Start the server
 startServer({
