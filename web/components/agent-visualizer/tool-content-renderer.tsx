@@ -27,6 +27,7 @@ export function ToolContentRenderer({ toolName, inputData, args, compact = false
     case 'TodoWrite':
       return <TodoContent data={inputData} />
     case 'Bash':
+    case 'exec_command':
       return <BashContent data={inputData} compact={compact} />
     case 'Write':
       return <WriteContent data={inputData} compact={compact} />
@@ -139,6 +140,7 @@ function TodoContent({ data }: { data: Record<string, unknown> }) {
 function BashContent({ data, compact }: { data: Record<string, unknown>; compact: boolean }) {
   const command = String(data.command || '')
   const description = String(data.description || '')
+  const workdir = typeof data.workdir === 'string' ? data.workdir : ''
   const maxLen = compact ? 120 : 300
 
   return (
@@ -146,6 +148,7 @@ function BashContent({ data, compact }: { data: Record<string, unknown>; compact
       {description && (
         <div className="text-[9px] mb-1 opacity-60" style={{ color: COLORS.assistantText }}>{description}</div>
       )}
+      {!compact && workdir && <div className="mb-1 break-all text-[9px] opacity-60">{workdir}</div>}
       <div className="rounded px-1.5 py-1 text-[9px] font-mono" style={{ background: COLORS.codeBlockBg, color: COLORS.tool_calling }}>
         <span className="opacity-55 mr-1">$</span>
         {command.length > maxLen ? command.slice(0, maxLen) + '...' : command}

@@ -7,7 +7,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -34,3 +38,12 @@ jobs:
 
       - name: Web typecheck
         run: pnpm --dir web exec tsc --noEmit
+
+      - name: Build VS Code extension and webview
+        run: pnpm --dir extension run build:all
+
+      - name: Build standalone dashboard
+        run: pnpm run build:app
+
+      - name: Verify Codex replay and live shell events
+        run: node --test app/test/codex-standalone.test.cjs

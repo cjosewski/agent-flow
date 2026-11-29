@@ -80,7 +80,7 @@ function broadcast(data: string) {
 
 const eventBuffer = new Map<string, AgentEvent[]>()
 
-function broadcastEvent(event: AgentEvent) {
+function broadcastEvent(event: AgentEvent, buffer = true) {
   sessionEventCount++
   if (event.type === 'model_detected') {
     const m = (event.payload as { model?: unknown } | undefined)?.model
@@ -89,7 +89,7 @@ function broadcastEvent(event: AgentEvent) {
   const sid = event.sessionId?.slice(0, SESSION_ID_DISPLAY) || '?'
   log(`[event] ${event.type} (session ${sid})`)
 
-  if (event.sessionId) {
+  if (buffer && event.sessionId) {
     let buf = eventBuffer.get(event.sessionId) || []
     buf.push(event)
     if (buf.length > MAX_EVENT_BUFFER) {
@@ -439,7 +439,8 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
   let codexWatcher: CodexSessionWatcher | null = null
   if (wantCodex) {
     codexWatcher = new CodexSessionWatcher(workspace)
-    codexWatcher.onEvent((event) => broadcastEvent(event))
+    // Codex can replay directly from its rollout for each new client.
+    codexWatcher.onEvent(event => broadcastEvent(event, false))
     codexWatcher.onSessionLifecycle((lifecycle) => {
       broadcastSessionLifecycle(lifecycle.type, lifecycle.sessionId, lifecycle.label)
     })
@@ -483,6 +484,7 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
         'Cache-Control': 'no-cache',
         'Connection': 'keep-alive',
       })
+      res.flushHeaders()
 
       sseClients.add(res)
       log(`[sse] Client connected (${sseClients.size} total)`)
@@ -519,6 +521,17 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
         if (buffered) {
           sendSSE(res, { type: 'agent-event-batch', events: buffered })
         }
+      }
+      if (codexWatcher) {
+        let batch: AgentEvent[] = []
+        codexWatcher.replaySessionStart(undefined, event => {
+          batch.push(event)
+          if (batch.length === 100) {
+            sendSSE(res, { type: 'agent-event-batch', events: batch })
+            batch = []
+          }
+        })
+        if (batch.length) sendSSE(res, { type: 'agent-event-batch', events: batch })
       }
     },
 

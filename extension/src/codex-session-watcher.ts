@@ -3,9 +3,8 @@
  *
  * Codex writes one JSONL file per session. Each file begins with a session_meta
  * record carrying the cwd, from which we match against the active VS Code
- * workspace. Discovery scans the past few days of session directories (to catch
- * sessions started near midnight), filters by cwd match and recency, and tails
- * matching files.
+ * workspace. Codex appends resumed turns to the original dated file. Discovery
+ * checks recent directories immediately and older dates in the background.
  *
  * No SQLite dependency — the canonical source is the filesystem. Respects
  * CODEX_HOME for non-default installs.
@@ -16,10 +15,9 @@ import * as path from 'path'
 import * as os from 'os'
 import { AgentEvent, SessionInfo } from './protocol'
 import {
-  ACTIVE_SESSION_AGE_S, INACTIVITY_TIMEOUT_MS, ORCHESTRATOR_NAME,
+  ACTIVE_SESSION_AGE_S, INACTIVITY_TIMEOUT_MS,
   POLL_FALLBACK_MS, SCAN_INTERVAL_MS, SESSION_ID_DISPLAY,
 } from './constants'
-import { readNewFileLines } from './fs-utils'
 import { createLogger } from './logger'
 import {
   CodexRolloutParser, CodexRolloutState, createCodexRolloutState,
@@ -32,6 +30,7 @@ const log = createLogger('CodexSessionWatcher')
 /** Number of past YYYY/MM/DD directories to scan during discovery.
  *  3 covers sessions near midnight + timezone-drift. */
 const SCAN_DAYS = 3
+const HISTORY_SCAN_INTERVAL_MS = 60_000
 
 /** Extract the session UUID from a rollout filename.
  *  Filenames look like: rollout-2026-04-22T09-15-00-{uuid}.jsonl */
@@ -44,13 +43,10 @@ interface WatchedCodexSession {
   pollTimer: NodeJS.Timeout | null
   inactivityTimer: NodeJS.Timeout | null
   fileSize: number
-  /** Leftover bytes past the last newline from the previous read — prepended
-   *  to the next chunk so a JSONL line split across reads gets reassembled. */
-  fileTail: string
+  observedSize: number
   sessionStartTime: number
   lastActivityTime: number
   sessionDetected: boolean
-  sessionCompleted: boolean
   label: string
   rolloutState: CodexRolloutState
   parser: CodexRolloutParser
@@ -64,12 +60,62 @@ function sessionsRoot(): string {
   return path.join(codexHome(), 'sessions')
 }
 
+/** Consume complete JSONL records within a fixed byte range. Keep incomplete
+ *  records on disk so a split UTF-8 character survives both polling and replay. */
+function readRollout(file: string, start: number, end: number, consume: (line: string) => void): number {
+  const fd = fs.openSync(file, 'r')
+  try {
+    const buffer = Buffer.alloc(64 * 1024)
+    let parts: Buffer[] = []
+    let committed = start
+    for (let offset = start; offset < end;) {
+      const n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, end - offset), offset)
+      if (!n) break
+      const chunk = buffer.subarray(0, n)
+      let index = 0
+      for (let nl = chunk.indexOf(10); nl >= 0; nl = chunk.indexOf(10, index)) {
+        const segment = chunk.subarray(index, nl)
+        const line = parts.length ? Buffer.concat([...parts, segment]) : segment
+        consume(line.toString('utf8'))
+        parts = []
+        index = nl + 1
+        committed = offset + index
+      }
+      if (index < n) parts.push(Buffer.from(chunk.subarray(index)))
+      offset += n
+    }
+    return committed
+  } finally { fs.closeSync(fd) }
+}
+
+/** Windows can defer mtime updates until Codex closes its writer. The JSONL
+ *  envelope puts the timestamp first, even when a tool result spans megabytes. */
+function latestRolloutTimestamp(file: string, size: number): number {
+  const fd = fs.openSync(file, 'r')
+  try {
+    const buffer = Buffer.alloc(16 * 1024)
+    let suffix = ''
+    for (let end = size; end > 0;) {
+      const start = Math.max(0, end - buffer.length)
+      const n = fs.readSync(fd, buffer, 0, end - start, start)
+      const lines = (buffer.toString('utf8', 0, n) + suffix).split('\n')
+      for (let i = lines.length - 1; i >= (start ? 1 : 0); i--) {
+        const match = /^\s*\{\s*"timestamp"\s*:\s*"([^"]+)"/.exec(lines[i])
+        const time = match ? Date.parse(match[1]) : NaN
+        if (Number.isFinite(time)) return time
+      }
+      suffix = lines[0].slice(0, 128)
+      end = start
+    }
+    return 0
+  } finally { fs.closeSync(fd) }
+}
+
 /** Walk the past SCAN_DAYS of sessions/YYYY/MM/DD directories relative to `now`.
  *  Codex's CLI partitioning can use either local or UTC dates depending on the
  *  platform; yield both to be safe. The 3-day window + dedup-via-Set makes this
  *  trivially cheap. */
-function recentSessionDirs(now: Date): string[] {
-  const root = sessionsRoot()
+function recentSessionDirs(root: string, now: Date): string[] {
   const seen = new Set<string>()
   for (let i = 0; i < SCAN_DAYS; i++) {
     const d = new Date(now.getTime() - i * 24 * 60 * 60 * 1000)
@@ -87,7 +133,8 @@ function recentSessionDirs(now: Date): string[] {
   return Array.from(seen)
 }
 
-/** Read the first line of a rollout file to extract cwd from session_meta.
+/** Read the root session's cwd. Spawned threads are represented in the parent
+ *  rollout and must not also appear as independent orchestrator tabs.
  *
  *  UTF-8 safety: `\n` is 0x0a, which never appears as a continuation byte in
  *  a multi-byte UTF-8 sequence (continuation bytes are 0x80–0xBF), so slicing
@@ -98,7 +145,7 @@ function recentSessionDirs(now: Date): string[] {
  *  it far larger — keep reading in chunks until the first newline, up to a
  *  1MB cap. Past the cap we give up: JSON.parse fails on the truncated object
  *  and we return null rather than emit a corrupted cwd. */
-function readSessionCwd(filePath: string): string | null {
+function readRootSessionCwd(filePath: string): string | null {
   const CHUNK_SIZE = 65536
   const MAX_FIRST_LINE = 1048576
   try {
@@ -121,8 +168,10 @@ function readSessionCwd(filePath: string): string | null {
       }
       const data = Buffer.concat(chunks)
       const line = data.subarray(0, end >= 0 ? end : data.length).toString('utf-8')
-      const parsed = JSON.parse(line) as { type?: string; payload?: { cwd?: string } }
+      const parsed = JSON.parse(line) as { type?: string; payload?: { cwd?: string; source?: string | { subagent?: unknown } } }
       if (parsed.type !== 'session_meta') return null
+      const source = parsed.payload?.source
+      if (source && typeof source === 'object' && 'subagent' in source) return null
       return typeof parsed.payload?.cwd === 'string' ? parsed.payload.cwd : null
     } finally { fs.closeSync(fd) }
   } catch { return null }
@@ -132,7 +181,11 @@ function readSessionCwd(filePath: string): string | null {
 
 export class CodexSessionWatcher implements AgentSessionWatcher {
   private dirWatchers = new Map<string, fs.FSWatcher>()
+  private rootWatcher: fs.FSWatcher | null = null
+  private historyTimer: NodeJS.Timeout | null = null
+  private disposed = false
   private sessions = new Map<string, WatchedCodexSession>()
+  private examined = new Map<string, { size: number; mtimeMs: number }>()
   private workspacePath: string | null = null
   private scanInterval: NodeJS.Timeout | null = null
   /** One-shot flag so the cwd-mismatch hint is logged at most once per process. */
@@ -149,101 +202,94 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
   /** Workspace path used as a cwd filter — Codex sessions are attached only if
    *  their session_meta.cwd matches this path (or is under it). Pass null/undefined
    *  to attach to any Codex session (useful when no workspace is open). */
-  constructor(private readonly workspace?: string | null) {}
+  constructor(private readonly workspace?: string | null, private readonly root = sessionsRoot()) {}
 
   isActive(): boolean {
     for (const s of this.sessions.values()) {
-      if (s.sessionDetected && !s.sessionCompleted) return true
+      if (s.sessionDetected && !s.rolloutState.completed) return true
     }
     return false
   }
 
   isSessionActive(sessionId: string): boolean {
     const s = this.sessions.get(sessionId)
-    return !!s && s.sessionDetected && !s.sessionCompleted
+    return !!s && s.sessionDetected && !s.rolloutState.completed
   }
 
   getActiveSessions(): SessionInfo[] {
     return Array.from(this.sessions.values()).map(s => ({
       id: s.sessionId,
       label: s.label,
-      status: s.sessionCompleted ? 'completed' : 'active',
+      status: s.rolloutState.completed ? 'completed' : 'active',
       startTime: s.sessionStartTime,
       lastActivityTime: s.lastActivityTime,
     }))
   }
 
-  replaySessionStart(sessionIds?: string[]): void {
+  replaySessionStart(sessionIds?: string[], emit: (event: AgentEvent) => void = e => this._onEvent.fire(e)): void {
     for (const [id, session] of this.sessions) {
       if (!session.sessionDetected) continue
       if (sessionIds && !sessionIds.includes(id)) continue
-      this._onSessionLifecycle.fire({ type: 'started', sessionId: id, label: session.label })
+      // Read only the observed prefix. A concurrent append belongs to the live
+      // tailer. Replaying must never advance its offsets, call maps or timers.
+      const state = createCodexRolloutState()
+      const parser = new CodexRolloutParser({
+        emit: event => emit({ ...event, sessionId: id }),
+        elapsed: () => Math.max(0, (session.lastActivityTime - session.sessionStartTime) / 1000),
+      }, session.sessionStartTime)
+      try {
+        readRollout(session.filePath, 0, session.fileSize, line => parser.processLine(line, state))
+        if (session.rolloutState.completed) parser.complete(state)
+      } catch (err) { log.warn('Could not replay Codex session:', err) }
     }
   }
 
   start(): void {
     if (this.workspace) {
-      try { this.workspacePath = fs.realpathSync(this.workspace) }
-      catch { this.workspacePath = this.workspace }
+      this.workspacePath = this.resolvePath(this.workspace)
     }
 
+    this.watchRoot()
     this.scanForSessions()
     this.scanInterval = setInterval(() => this.scanForSessions(), SCAN_INTERVAL_MS)
+    void this.scanOlderSessions()
+    log.info(`Watching ${this.root} for workspace ${this.workspacePath ?? '<any>'}`)
+  }
 
-    // Watch the sessions root for new day directories appearing.
-    const root = sessionsRoot()
-    if (fs.existsSync(root)) {
-      try {
-        const rootWatcher = fs.watch(root, { recursive: false }, () => this.scanForSessions())
-        this.dirWatchers.set(root, rootWatcher)
-      } catch (err) { log.debug('Root dir watch failed:', err) }
-    }
+  private watchRoot(): void {
+    try {
+      this.rootWatcher = fs.watch(this.root, { recursive: true }, (_event, name) => {
+        if (name && /^\d{4}[\\/]\d{2}[\\/]\d{2}[\\/]rollout-[^\\/]+\.jsonl$/.test(name)) {
+          this.inspectRollout(path.join(this.root, name))
+        }
+      })
+      this.rootWatcher.on('error', err => {
+        log.debug('Root directory watch stopped:', err)
+        this.rootWatcher?.close()
+        this.rootWatcher = null
+      })
+    } catch (err) { log.debug('Recursive watch unavailable:', err) }
+  }
 
-    log.info(`Watching ${root} for workspace ${this.workspacePath ?? '<any>'}`)
+  private watchDay(dir: string): void {
+    if (this.rootWatcher || this.dirWatchers.has(dir)) return
+    try {
+      const watcher = fs.watch(dir, (_event, name) => {
+        if (name) this.inspectRollout(path.join(dir, name))
+      })
+      watcher.on('error', () => { watcher.close(); this.dirWatchers.delete(dir) })
+      this.dirWatchers.set(dir, watcher)
+    } catch (err) { log.debug('Day directory watch unavailable:', dir, err) }
   }
 
   private scanForSessions(): void {
-    const now = new Date()
     let skippedByCwd = 0
-    for (const dir of recentSessionDirs(now)) {
-      if (!fs.existsSync(dir)) continue
-
-      // Watch this day's directory so we pick up new rollout files quickly
-      if (!this.dirWatchers.has(dir)) {
-        try {
-          const w = fs.watch(dir, () => this.scanForSessions())
-          this.dirWatchers.set(dir, w)
-        } catch (err) { log.debug('Dir watch failed:', dir, err) }
-      }
-
+    for (const dir of recentSessionDirs(this.root, new Date())) {
       let entries: string[]
-      try { entries = fs.readdirSync(dir) }
-      catch { continue }
-
+      try { entries = fs.readdirSync(dir) } catch { continue }
+      this.watchDay(dir)
       for (const name of entries) {
-        if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue
-        const filePath = path.join(dir, name)
-        if (this.sessions.has(this.sessionIdFor(filePath))) continue
-
-        // Recency filter — skip stale files
-        let stat: fs.Stats
-        try { stat = fs.statSync(filePath) } catch { continue }
-        if (stat.size === 0) continue
-        const ageS = (Date.now() - stat.mtimeMs) / 1000
-        if (ageS > ACTIVE_SESSION_AGE_S) continue
-
-        // Workspace filter — only attach if cwd matches (or no workspace set)
-        if (this.workspacePath) {
-          const cwd = readSessionCwd(filePath)
-          if (cwd === null) continue
-          const resolvedCwd = this.resolvePath(cwd)
-          if (!resolvedCwd || !this.pathMatchesWorkspace(resolvedCwd)) {
-            skippedByCwd++
-            continue
-          }
-        }
-
-        this.attachSession(filePath, stat)
+        if (this.inspectRollout(path.join(dir, name)) === 'other-workspace') skippedByCwd++
       }
     }
 
@@ -253,11 +299,66 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     if (skippedByCwd > 0 && this.sessions.size === 0 && !this.cwdMismatchWarned) {
       this.cwdMismatchWarned = true
       log.warn(
-        `Found ${skippedByCwd} recent Codex session(s), but none ran in ${this.workspacePath}. ` +
+        `Found ${skippedByCwd} recent Codex session(s) in other workspaces. Watching ${this.workspacePath}. ` +
         `Codex sessions are only shown for the current workspace — launch the visualizer from the ` +
         `directory where Codex runs (or open that folder in VS Code).`,
       )
     }
+  }
+
+  /** A fresh start can miss a resume notification that already happened.
+   *  Walk only YYYY/MM/DD partitions. Async directory iteration also yields
+   *  between batches so a large history doesn't block the extension host. */
+  private async scanOlderSessions(): Promise<void> {
+    const recent = new Set(recentSessionDirs(this.root, new Date()))
+    const visit = async (dir: string, depth: number): Promise<void> => {
+      if (this.disposed || recent.has(dir)) return
+      try {
+        const entries = await fs.promises.opendir(dir)
+        if (depth === 3 && !this.disposed) this.watchDay(dir)
+        for await (const entry of entries) {
+          if (this.disposed) return
+          const file = path.join(dir, entry.name)
+          if (depth === 3) {
+            if (entry.isFile()) this.inspectRollout(file)
+          } else if (entry.isDirectory() && (depth === 0 ? /^\d{4}$/ : /^\d{2}$/).test(entry.name)) {
+            await visit(file, depth + 1)
+          }
+        }
+      } catch (err) { log.debug('Cannot scan session directory:', dir, err) }
+    }
+    await visit(this.root, 0)
+    if (!this.disposed) this.historyTimer = setTimeout(() => void this.scanOlderSessions(), HISTORY_SCAN_INTERVAL_MS)
+  }
+
+  private inspectRollout(filePath: string): 'other-workspace' | void {
+    const name = path.basename(filePath)
+    if (this.disposed || !name.startsWith('rollout-') || !name.endsWith('.jsonl')) return
+    if (this.sessions.has(this.sessionIdFor(filePath))) return
+
+    let stat: fs.Stats
+    try { stat = fs.statSync(filePath) } catch { this.examined.delete(filePath); return }
+    if (!stat.isFile() || !stat.size) return
+    const previous = this.examined.get(filePath)
+    if (previous?.size === stat.size && previous.mtimeMs === stat.mtimeMs) return
+    this.examined.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs })
+
+    const now = Date.now()
+    const cutoff = now - ACTIVE_SESSION_AGE_S * 1000
+    let lastActivity = previous && stat.size > previous.size ? now : stat.mtimeMs
+    const cwd = readRootSessionCwd(filePath)
+    if (!cwd) return
+    if (this.workspacePath && !this.pathMatchesWorkspace(this.resolvePath(cwd))) {
+      if (lastActivity >= cutoff) return 'other-workspace'
+      return
+    }
+    if (lastActivity < cutoff) {
+      try { lastActivity = Math.max(lastActivity, latestRolloutTimestamp(filePath, stat.size)) }
+      catch { this.examined.delete(filePath); return }
+      if (lastActivity < cutoff) return
+    }
+    this.examined.delete(filePath)
+    this.attachSession(filePath, stat, lastActivity)
   }
 
   private sessionIdFor(filePath: string): string {
@@ -265,24 +366,31 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     return m ? m[1] : path.basename(filePath, '.jsonl')
   }
 
-  private resolvePath(p: string): string | null {
-    try { return fs.realpathSync(p) } catch { return p }
+  private resolvePath(p: string): string {
+    try { return fs.realpathSync.native(p) } catch { return path.normalize(p) }
   }
 
-  /** Windows filesystems are case-insensitive and tools disagree on drive-letter
-   *  case (VS Code reports `c:\...`, Codex writes `C:\...`) — compare folded there. */
+  /** path.relative respects Windows drive letters and filesystem roots. On
+   *  macOS the actual volume determines whether alternate spellings match. */
   private pathMatchesWorkspace(p: string): boolean {
     if (!this.workspacePath) return true
-    const fold = (s: string) => process.platform === 'win32' ? s.toLowerCase() : s
-    const candidate = fold(p)
-    const workspace = fold(this.workspacePath)
-    if (candidate === workspace) return true
-    return candidate.startsWith(workspace + path.sep)
+    const relative = path.relative(this.workspacePath, p)
+    if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) return true
+    if (process.platform !== 'darwin') return false
+    const parts = this.workspacePath.split(path.sep)
+    const ancestor = p.split(path.sep).slice(0, parts.length).join(path.sep)
+    if (ancestor.normalize().toLowerCase() !== this.workspacePath.normalize().toLowerCase()) return false
+    try {
+      const workspace = fs.statSync(this.workspacePath, { bigint: true })
+      const candidate = fs.statSync(ancestor, { bigint: true })
+      return workspace.dev === candidate.dev && workspace.ino === candidate.ino
+    } catch { return false }
   }
 
-  private attachSession(filePath: string, stat: fs.Stats): void {
+  private attachSession(filePath: string, stat: fs.Stats, lastActivity: number): void {
     const sessionId = this.sessionIdFor(filePath)
     const label = `Codex ${sessionId.slice(0, SESSION_ID_DISPLAY)}`
+    const startTime = stat.birthtimeMs || stat.mtimeMs
 
     // Build the parser once per session so the delegate closures capture the
     // right session reference and re-emission is stateless on this side.
@@ -298,7 +406,10 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
         s.label = newLabel
         this._onSessionLifecycle.fire({ type: 'updated', sessionId, label: newLabel })
       },
-    })
+      setActive: active => {
+        this._onSessionLifecycle.fire({ type: active ? 'started' : 'ended', sessionId, label: session.label })
+      },
+    }, startTime)
 
     const session: WatchedCodexSession = {
       sessionId,
@@ -307,32 +418,33 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
       pollTimer: null,
       inactivityTimer: null,
       fileSize: 0,
-      fileTail: '',
-      sessionStartTime: stat.birthtimeMs || stat.mtimeMs,
-      lastActivityTime: stat.mtimeMs,
+      observedSize: 0,
+      sessionStartTime: startTime,
+      lastActivityTime: lastActivity,
       sessionDetected: false,
-      sessionCompleted: false,
       label,
       rolloutState: createCodexRolloutState(),
       parser,
     }
     this.sessions.set(sessionId, session)
 
-    // Drain existing content first, so late-opening panels see full history.
-    this.readNewLines(sessionId)
-
     session.sessionDetected = true
     this._onSessionDetected.fire(sessionId)
     this._onSessionLifecycle.fire({ type: 'started', sessionId, label })
+    this.readNewLines(sessionId)
 
     try {
       session.fileWatcher = fs.watch(filePath, () => this.readNewLines(sessionId))
+      session.fileWatcher.on('error', err => {
+        log.debug('File watch stopped, continuing to poll:', err)
+        session.fileWatcher?.close()
+        session.fileWatcher = null
+      })
     } catch (err) { log.debug('File watch failed:', filePath, err) }
 
     // fs.watch on macOS sometimes silently stops after long idle — poll as backup.
     session.pollTimer = setInterval(() => this.readNewLines(sessionId), POLL_FALLBACK_MS)
 
-    this.resetInactivityTimer(sessionId)
     log.info(`Attached to session ${sessionId.slice(0, SESSION_ID_DISPLAY)} at ${filePath}`)
   }
 
@@ -340,46 +452,35 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     const session = this.sessions.get(sessionId)
     if (!session) return
 
-    const result = readNewFileLines(session.filePath, session.fileSize, session.fileTail)
-    if (!result) return
-    session.fileSize = result.newSize
-    session.fileTail = result.tail
-    session.lastActivityTime = Date.now()
+    try {
+      const { size } = fs.statSync(session.filePath)
+      if (size === session.observedSize) return
+      const start = size < session.observedSize ? 0 : session.fileSize
+      session.fileSize = readRollout(session.filePath, start, size, line => {
+        try { session.parser.processLine(line, session.rolloutState) }
+        catch (err) { log.debug('Parser threw on line:', err) }
+      })
+      session.observedSize = size
+      if (session.fileSize === start) return
+      if (start > 0) session.lastActivityTime = Date.now()
+    } catch (err) { log.debug('Could not read rollout:', err); return }
 
-    // Re-activate if the session had been marked complete on inactivity —
-    // new content means the user resumed the Codex CLI.
-    if (session.sessionCompleted) {
-      session.sessionCompleted = false
-      this._onSessionLifecycle.fire({ type: 'started', sessionId, label: session.label })
-      log.info(`Session ${sessionId.slice(0, SESSION_ID_DISPLAY)} re-activated after idle`)
-    }
-
-    for (const line of result.lines) {
-      try { session.parser.processLine(line, session.rolloutState) }
-      catch (err) { log.debug('Parser threw on line:', err) }
-    }
-
-    this.resetInactivityTimer(sessionId)
+    if (session.inactivityTimer) clearTimeout(session.inactivityTimer)
+    if (!session.rolloutState.completed) this.resetInactivityTimer(sessionId)
   }
 
   private resetInactivityTimer(sessionId: string): void {
     const session = this.sessions.get(sessionId)
     if (!session) return
-    if (session.inactivityTimer) { clearTimeout(session.inactivityTimer) }
     session.inactivityTimer = setTimeout(() => {
-      if (session.sessionCompleted) return
-      session.sessionCompleted = true
-      this._onEvent.fire({
-        time: (Date.now() - session.sessionStartTime) / 1000,
-        type: 'agent_complete',
-        payload: { name: ORCHESTRATOR_NAME, sessionEnd: true },
-        sessionId,
-      })
-      this._onSessionLifecycle.fire({ type: 'ended', sessionId, label: session.label })
+      session.parser.complete(session.rolloutState)
     }, INACTIVITY_TIMEOUT_MS)
   }
 
   dispose(): void {
+    this.disposed = true
+    this.rootWatcher?.close()
+    if (this.historyTimer) clearTimeout(this.historyTimer)
     if (this.scanInterval) { clearInterval(this.scanInterval) }
     for (const w of this.dirWatchers.values()) w.close()
     this.dirWatchers.clear()
@@ -389,6 +490,7 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
       if (s.inactivityTimer) clearTimeout(s.inactivityTimer)
     }
     this.sessions.clear()
+    this.examined.clear()
     this._onEvent.dispose()
     this._onSessionDetected.dispose()
     this._onSessionLifecycle.dispose()

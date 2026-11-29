@@ -22,19 +22,18 @@
  *   Reasoning    — emitted from event_msg.agent_reasoning only. response_item's
  *                   reasoning payload carries encrypted_content + summary[] and
  *                   isn't useful for display.
- *   Tool results — emitted from function_call_output / custom_tool_call_output
- *                   only. event_msg.exec_command_end / patch_apply_end are
- *                   parallel signals and are skipped.
+ *   Tool results — response items carry direct tool results. CommandExecution
+ *                   items also expose shell calls nested in Codex App tools.
+ *                   Match command IDs to suppress mirrored completions.
  *
- * Subagents: Codex does not currently expose subagent spawning in rollouts.
- * The parser emits a single orchestrator; if Codex adds spawn_agent / wait_agent
- * in future, add mapping here.
+ * Collaboration calls and notifications in the parent's rollout identify its
+ * children. Keep their lifecycle separate from that of an individual tool call.
  */
 
-import { AgentEvent } from './protocol'
+import { AgentEvent, emitSubagentSpawn } from './protocol'
 import {
   ORCHESTRATOR_NAME, HASH_PREFIX_MAX, MESSAGE_MAX, PREVIEW_MAX, RESULT_MAX,
-  SYSTEM_PROMPT_BASE_TOKENS, SYSTEM_CONTENT_PREFIXES,
+  SYSTEM_PROMPT_BASE_TOKENS, SYSTEM_CONTENT_PREFIXES, ARGS_MAX,
 } from './constants'
 import {
   summarizeInput, summarizeResult, extractInputData, extractFilePath,
@@ -60,6 +59,9 @@ export interface PendingCodexToolCall {
   args: string
   startTime: number
   filePath?: string
+  target?: string
+  spawnObserved?: boolean
+  nestedCommand?: boolean
 }
 
 export interface CodexRolloutState {
@@ -71,12 +73,17 @@ export interface CodexRolloutState {
   label: string | null
   /** Pending tool calls, keyed by call_id. */
   pendingToolCalls: Map<string, PendingCodexToolCall>
+  completedCommandIds: Set<string>
   /** Content hashes of already-emitted messages (for dedup across replays). */
   seenMessageHashes: Set<string>
   /** Running token breakdown. */
   contextBreakdown: CodexContextBreakdown
   /** Orchestrator agent_spawn emitted flag. */
   spawnEmitted: boolean
+  turnId: string | null
+  turnEnded: boolean
+  completed: boolean
+  liveChildren: Set<string>
   /** Last emitted model id, so we only emit model_detected when it changes. */
   lastEmittedModel: string | null
   /** Authoritative total tokens from the last event_msg.token_count, if any. */
@@ -91,6 +98,7 @@ export function createCodexRolloutState(): CodexRolloutState {
     cwd: null,
     label: null,
     pendingToolCalls: new Map(),
+    completedCommandIds: new Set(),
     seenMessageHashes: new Set(),
     contextBreakdown: {
       systemPrompt: SYSTEM_PROMPT_BASE_TOKENS,
@@ -100,6 +108,10 @@ export function createCodexRolloutState(): CodexRolloutState {
       subagentResults: 0,
     },
     spawnEmitted: false,
+    turnId: null,
+    turnEnded: false,
+    completed: false,
+    liveChildren: new Set(),
     lastEmittedModel: null,
     lastReportedTokens: null,
     reportedContextWindow: null,
@@ -115,6 +127,7 @@ export interface CodexParserDelegate {
   elapsed(): number
   /** Called when a session label is derived from the first user message. */
   setLabel?(label: string): void
+  setActive?(active: boolean): void
 }
 
 // ─── Record shapes (structural typing, all fields optional) ────────────────
@@ -122,6 +135,7 @@ export interface CodexParserDelegate {
 interface RolloutRecord {
   type?: string
   payload?: unknown
+  timestamp?: string
 }
 
 interface MessageContent {
@@ -130,6 +144,7 @@ interface MessageContent {
 }
 
 interface MessagePayload {
+  id?: string
   role?: string
   content?: MessageContent[] | string
 }
@@ -142,18 +157,13 @@ interface FunctionCallPayload {
 
 interface FunctionCallOutputPayload {
   call_id?: string
-  output?: string | { output?: string; metadata?: unknown }
+  output?: string | MessageContent[] | { output?: string; metadata?: unknown }
 }
 
 interface CustomToolCallPayload {
   name?: string
   input?: string
   call_id?: string
-}
-
-interface CustomToolCallOutputPayload {
-  call_id?: string
-  output?: string | { output?: string; metadata?: unknown }
 }
 
 interface WebSearchCallPayload {
@@ -195,9 +205,10 @@ function flattenContent(content: MessageContent[] | string | undefined): string 
 /** Markers identifying Codex-injected user messages that contain no real user prompt. */
 const CODEX_PURE_INJECTION_PREFIXES = [
   '# AGENTS.md instructions for', // project-level instructions
+  '# AGENTS.md instructions\n',   // Codex App project instructions
   '<environment_context>',         // per-turn environment metadata
   '<turn_aborted>',                // interruption marker
-  '<subagent_notification>',       // reserved for future subagent support
+  '<subagent_notification>',
 ]
 
 /** Marker the Codex IDE wrapper places before the actual user prompt. */
@@ -236,19 +247,34 @@ function parseArgsJson(raw: string | undefined): Record<string, unknown> | undef
   } catch { return undefined }
 }
 
-/** Extract an output string from a function_call_output payload.
- *  Codex sometimes encodes output as a JSON object with nested .output. */
-function extractOutputString(raw: FunctionCallOutputPayload['output']): string {
-  if (typeof raw === 'string') {
-    // May itself be a JSON envelope: try to unwrap .output
-    try {
-      const parsed = JSON.parse(raw)
-      if (isRecord(parsed) && typeof parsed.output === 'string') return parsed.output
-    } catch { /* raw string, return as-is */ }
-    return raw
+function readToolOutput(raw: FunctionCallOutputPayload['output'], shell: boolean): { text: string; exitCode?: number } {
+  const content = Array.isArray(raw) ? raw.map(part => part?.text).filter(Boolean).join('\n') : raw
+  const envelope = typeof content === 'string' ? parseArgsJson(content) : content
+  if (envelope && typeof envelope.output === 'string') {
+    const meta = envelope.metadata
+    return { text: envelope.output, exitCode: isRecord(meta) && typeof meta.exit_code === 'number' ? meta.exit_code : undefined }
   }
-  if (isRecord(raw) && typeof raw.output === 'string') return raw.output
-  return ''
+  const text = typeof content === 'string' ? content : ''
+  // Unified exec also serializes metadata as a text header before stdout.
+  // Match only the header so command output cannot set its own exit status.
+  if (shell) {
+    const header = /^(?:Chunk ID: [^\r\n]+\r?\n)?Wall time: [^\r\n]+\r?\nProcess exited with code (-?\d+)\r?\n(?:Original token count: \d+\r?\n)?(?:Final output|Output):(?:\r?\n|$)/.exec(text)
+    if (header) return { text: text.slice(header[0].length), exitCode: Number(header[1]) }
+  }
+  return { text }
+}
+
+/** Decode the writer's argv even when replay runs on a different OS. */
+function commandText(argv: unknown): string {
+  if (!Array.isArray(argv) || !argv.length || !argv.every(arg => typeof arg === 'string')) return ''
+  const shell = argv[0].split(/[\\/]/).pop()?.toLowerCase() ?? ''
+  let flag: RegExp | undefined
+  if (/^(?:pwsh|powershell)(?:\.exe)?$/.test(shell)) flag = /^-(?:command|c)$/i
+  else if (/^(?:sh|bash|dash|zsh|ksh|fish)(?:\.exe)?$/.test(shell)) flag = /^-[a-z]*c$/
+  else if (/^cmd(?:\.exe)?$/.test(shell)) flag = /^\/c$/i
+  const index = flag ? argv.findIndex((arg, i) => i > 0 && flag.test(arg)) : -1
+  if (index >= 0 && index === argv.length - 2) return argv[index + 1]
+  return argv.map(arg => !arg || /[\s"']/.test(arg) ? JSON.stringify(arg) : arg).join(' ')
 }
 
 /** Pull the first "*** Update File: /path" line out of an apply_patch body. */
@@ -260,7 +286,12 @@ function extractPatchFilePath(patch: string): string | undefined {
 // ─── Parser ────────────────────────────────────────────────────────────────
 
 export class CodexRolloutParser {
-  constructor(private delegate: CodexParserDelegate) {}
+  private readonly delegate: CodexParserDelegate
+  private recordTime?: number
+
+  constructor(delegate: CodexParserDelegate, private readonly startTime?: number) {
+    this.delegate = { ...delegate, elapsed: () => this.recordTime ?? delegate.elapsed() }
+  }
 
   /** Parse a single JSONL line. Silently skips unparseable/unknown lines. */
   processLine(line: string, state: CodexRolloutState): void {
@@ -271,7 +302,20 @@ export class CodexRolloutParser {
     try { record = JSON.parse(trimmed) as RolloutRecord }
     catch { return /* partial line at file tail; resume on next read */ }
 
+    if (!isRecord(record)) return
+    const timestamp = typeof record.timestamp === 'string' ? Date.parse(record.timestamp) : NaN
+    if (this.startTime !== undefined && Number.isFinite(timestamp)) {
+      this.recordTime = Math.max(0, (timestamp - this.startTime) / 1000)
+    }
+    try { this.processRecord(record, state) }
+    finally { this.recordTime = undefined }
+  }
+
+  private processRecord(record: RolloutRecord, state: CodexRolloutState): void {
     this.ensureSpawned(state)
+    // Legacy rollouts and long-running commands can grow again after an idle
+    // timeout without a new task_started. A trailing token count is not work.
+    if (state.completed && !state.turnEnded && record.type === 'response_item') this.resume(state)
 
     switch (record.type) {
       case 'session_meta':
@@ -296,8 +340,35 @@ export class CodexRolloutParser {
     this.delegate.emit({
       time: this.delegate.elapsed(),
       type: 'agent_spawn',
-      payload: { name: ORCHESTRATOR_NAME, isMain: true, task: 'Codex session', runtime: 'codex' },
+      payload: { name: ORCHESTRATOR_NAME, isMain: true, task: state.label ?? 'Codex session', runtime: 'codex',
+        ...(state.model ? { model: state.model } : {}) },
     })
+  }
+
+  resume(state: CodexRolloutState): void {
+    state.turnEnded = false
+    if (!state.completed) return
+    state.completed = false
+    this.delegate.setActive?.(true)
+    state.spawnEmitted = false
+    this.ensureSpawned(state)
+    this.emitContextUpdate(state)
+    for (const id of state.liveChildren) {
+      emitSubagentSpawn(this.delegate, this.childParent(id), id, id)
+    }
+    for (const [toolUseId, call] of state.pendingToolCalls) {
+      this.delegate.emit({ time: this.delegate.elapsed(), type: 'tool_call_start',
+        payload: { agent: ORCHESTRATOR_NAME, toolUseId, tool: call.name, args: call.args } })
+    }
+  }
+
+  complete(state: CodexRolloutState): void {
+    if (state.completed) return
+    state.completed = true
+    if (state.turnEnded) state.pendingToolCalls.clear()
+    this.delegate.emit({ time: this.delegate.elapsed(), type: 'agent_complete',
+      payload: { name: ORCHESTRATOR_NAME, sessionEnd: true } })
+    this.delegate.setActive?.(false)
   }
 
   // ─── session_meta ────────────────────────────────────────────────────────
@@ -347,7 +418,7 @@ export class CodexRolloutParser {
       case 'custom_tool_call':
         return this.handleCustomToolCall(payload as CustomToolCallPayload, state)
       case 'custom_tool_call_output':
-        return this.handleCustomToolCallOutput(payload as CustomToolCallOutputPayload, state)
+        return this.handleFunctionCallOutput(payload as FunctionCallOutputPayload, state)
       case 'web_search_call':
         return this.handleWebSearchCall(payload as WebSearchCallPayload)
       // `reasoning` items carry encrypted_content + a short summary; we emit
@@ -359,15 +430,22 @@ export class CodexRolloutParser {
     const role = payload.role
     if (role !== 'user' && role !== 'assistant') return // skip 'developer' and other injected roles
 
-    const rawText = flattenContent(payload.content)
-    if (!rawText) return
-
-    // Codex wraps real user prompts inside IDE-context blocks; extract the
-    // actual prompt and skip pure injection messages entirely.
-    const text = role === 'user' ? extractCodexUserText(rawText) : rawText
+    // The App can put project instructions, environment and user text in
+    // separate blocks of one message. Only the user-authored blocks label it.
+    const blocks = Array.isArray(payload.content)
+      ? payload.content.map(c => c?.text).filter((text): text is string => typeof text === 'string')
+      : typeof payload.content === 'string' ? [payload.content] : []
+    if (role === 'user') {
+      for (const block of blocks) this.handleChildNotification(block, state)
+    }
+    const text = role === 'user'
+      ? blocks.map(extractCodexUserText).filter(Boolean).join('\n')
+      : flattenContent(payload.content)
     if (!text) return
 
-    const hash = `${role}:${text.slice(0, HASH_PREFIX_MAX)}`
+    if (role === 'user') this.resume(state)
+
+    const hash = payload.id ? `${role}:id:${payload.id}` : `${role}:${state.turnId ?? ''}:${text.slice(0, HASH_PREFIX_MAX)}`
     if (state.seenMessageHashes.has(hash)) return
     state.seenMessageHashes.add(hash)
 
@@ -395,13 +473,18 @@ export class CodexRolloutParser {
     const name = payload.name || 'unknown'
     const callId = payload.call_id
     if (!callId) return
-
     const args = parseArgsJson(payload.arguments)
+    this.startFunctionCall(callId, name, args, state)
+  }
+
+  private startFunctionCall(callId: string, name: string, args: Record<string, unknown> | undefined, state: CodexRolloutState, nestedCommand = false): void {
+    if (name === 'exec_command' && (state.completedCommandIds.has(callId) || state.pendingToolCalls.has(callId))) return
     const argsSummary = summarizeInput(name, args)
     const filePath = extractFilePath(args)
 
     state.pendingToolCalls.set(callId, {
-      name, args: argsSummary, startTime: Date.now(), filePath,
+      name, args: argsSummary, startTime: Date.now(), filePath, nestedCommand,
+      target: typeof args?.id === 'string' ? args.id : typeof args?.target === 'string' ? args.target : undefined,
     })
 
     this.delegate.emit({
@@ -423,14 +506,22 @@ export class CodexRolloutParser {
     if (!callId) return
     const pending = state.pendingToolCalls.get(callId)
     if (!pending) return
+    const output = readToolOutput(payload.output, pending.name === 'exec_command')
+    this.finishToolCall(callId, output.text, state, output.exitCode)
+  }
+
+  private finishToolCall(callId: string, output: string, state: CodexRolloutState, exitCode?: number, failed?: boolean): void {
+    const pending = state.pendingToolCalls.get(callId)
+    if (!pending) return
     state.pendingToolCalls.delete(callId)
 
-    const output = extractOutputString(payload.output)
-    const resultSummary = summarizeResult(output).slice(0, RESULT_MAX)
-    const tokenCost = estimateTokenCost(pending.name, output)
+    if (pending.name === 'exec_command') state.completedCommandIds.add(callId)
+    const resultSummary = summarizeResult(exitCode === undefined ? output : `Exit ${exitCode}${output ? '\n' + output : ''}`)
+    // A nested command's output is already counted by its enclosing tool.
+    const tokenCost = pending.nestedCommand ? 0 : estimateTokenCost(pending.name, output)
     state.contextBreakdown.toolResults += tokenCost
 
-    const isError = detectError(output)
+    const isError = exitCode === undefined ? failed ?? detectError(output) : exitCode !== 0
     const discovery = buildDiscovery(pending.name, pending.filePath, output)
 
     this.delegate.emit({
@@ -442,11 +533,13 @@ export class CodexRolloutParser {
         toolUseId: callId,
         result: resultSummary,
         tokenCost,
+        ...(exitCode !== undefined ? { exitCode } : {}),
         ...(isError ? { isError: true, errorMessage: resultSummary } : {}),
         ...(discovery ? { discovery } : {}),
       },
     })
-    this.emitContextUpdate(state)
+    if (!pending.nestedCommand) this.emitContextUpdate(state)
+    this.handleCollaborationResult(pending, output, state)
   }
 
   private handleCustomToolCall(payload: CustomToolCallPayload, state: CodexRolloutState): void {
@@ -456,8 +549,8 @@ export class CodexRolloutParser {
 
     // Custom tool input is a raw string (e.g. the full apply_patch body), not JSON.
     const rawInput = typeof payload.input === 'string' ? payload.input : ''
-    const argsSummary = summarizeInput(name, { patch: rawInput })
-    const filePath = extractPatchFilePath(rawInput)
+    const argsSummary = name === 'apply_patch' ? summarizeInput(name, { patch: rawInput }) : rawInput.slice(0, ARGS_MAX)
+    const filePath = name === 'apply_patch' ? extractPatchFilePath(rawInput) : undefined
 
     state.pendingToolCalls.set(callId, {
       name, args: argsSummary, startTime: Date.now(), filePath,
@@ -475,11 +568,6 @@ export class CodexRolloutParser {
         inputData: extractInputData(name, { patch: rawInput }),
       },
     })
-  }
-
-  private handleCustomToolCallOutput(payload: CustomToolCallOutputPayload, state: CodexRolloutState): void {
-    // Same shape as function_call_output for our purposes.
-    this.handleFunctionCallOutput(payload, state)
   }
 
   private handleWebSearchCall(payload: WebSearchCallPayload): void {
@@ -514,16 +602,145 @@ export class CodexRolloutParser {
   private handleEventMsg(payload: unknown, state: CodexRolloutState): void {
     if (!isRecord(payload)) return
     switch (payload.type) {
+      case 'task_started':
+      case 'turn_started':
+        if (state.turnEnded || state.turnId !== payload.turn_id) state.completedCommandIds.clear()
+        state.turnId = typeof payload.turn_id === 'string' ? payload.turn_id : null
+        this.resume(state)
+        return
+      case 'task_complete':
+      case 'turn_complete':
+      case 'turn_aborted':
+        if (state.turnId && payload.turn_id && state.turnId !== payload.turn_id) return
+        state.turnEnded = true
+        if (state.liveChildren.size === 0) this.complete(state)
+        return
+      case 'sub_agent_activity':
+        return this.handleChildActivity(payload, state)
+      case 'item_started':
+      case 'item_completed':
+        if (!isRecord(payload.item)) return
+        if (payload.item.type === 'CommandExecution') {
+          this.handleCommandItem(payload.item, payload.type === 'item_completed', state)
+        } else if (payload.type === 'item_completed' && payload.item.type === 'SubAgentActivity') {
+          this.handleChildActivity(payload.item, state)
+        }
+        return
+      case 'collab_agent_spawn_end':
+        this.markObservedSpawn(payload.call_id, state)
+        return this.updateChild(payload.new_thread_id, payload.status, state, payload.prompt)
+      case 'collab_waiting_end':
+        if (isRecord(payload.statuses)) {
+          for (const [id, status] of Object.entries(payload.statuses)) this.updateChild(id, status, state)
+        }
+        return
+      case 'collab_close_end':
+        return this.updateChild(payload.receiver_thread_id, 'shutdown', state)
       case 'agent_reasoning':
         return this.handleAgentReasoning(payload, state)
       case 'token_count':
         return this.handleTokenCount(payload, state)
       // Other event_msg types are either mirrors of response_item content
       // (agent_message, user_message, exec_command_end, patch_apply_end) or
-      // metadata we don't currently surface (task_started, task_complete,
-      // turn_aborted, context_compacted — the latter paired with the
-      // top-level `compacted` record which we handle authoritatively).
+      // metadata such as context_compacted, paired with a top-level compacted record.
     }
+  }
+
+  private handleCommandItem(item: Record<string, unknown>, completed: boolean, state: CodexRolloutState): void {
+    const id = item.id
+    if (typeof id !== 'string' || !id || state.completedCommandIds.has(id)) return
+    if (state.completed && !state.turnEnded) this.resume(state)
+    if (!state.pendingToolCalls.has(id)) {
+      const cmd = commandText(item.command)
+      if (!cmd) return
+      this.startFunctionCall(id, 'exec_command', { cmd, workdir: item.cwd }, state, true)
+    }
+    if (!completed || item.status === 'in_progress') return
+    const exitCode = typeof item.exit_code === 'number' ? item.exit_code : undefined
+    const output = typeof item.aggregated_output === 'string' ? item.aggregated_output : ''
+    this.finishToolCall(id, output, state, exitCode, item.status === 'failed' || item.status === 'declined' || item.status === 'interrupted')
+  }
+
+  private handleChildActivity(item: Record<string, unknown>, state: CodexRolloutState): void {
+    if (item.kind === 'started') {
+      this.markObservedSpawn(item.id ?? item.event_id, state)
+      this.updateChild(item.agent_path, 'running', state)
+    }
+    if (item.kind === 'completed' || item.kind === 'interrupted') this.updateChild(item.agent_path, item.kind, state)
+  }
+
+  private markObservedSpawn(callId: unknown, state: CodexRolloutState): void {
+    const call = typeof callId === 'string' ? state.pendingToolCalls.get(callId) : undefined
+    if (call?.name === 'spawn_agent') call.spawnObserved = true
+  }
+
+  private handleChildNotification(text: string, state: CodexRolloutState): void {
+    const match = text.trim().match(/^<subagent_notification>\s*([\s\S]*?)\s*<\/subagent_notification>$/)
+    if (!match) return
+    const notice = parseArgsJson(match[1])
+    if (notice) this.updateChild(notice.agent_id, notice.status, state)
+  }
+
+  private handleCollaborationResult(call: PendingCodexToolCall, output: string, state: CodexRolloutState): void {
+    // A wait timeout or a failed spawn has no child lifecycle transition.
+    switch (call.name) {
+      case 'spawn_agent': {
+        if (call.spawnObserved) break
+        const result = parseArgsJson(output)
+        this.updateChild(result?.task_name ?? result?.agent_id, 'running', state, call.args)
+        break
+      }
+      case 'wait':
+      case 'wait_agent': {
+        const statuses = parseArgsJson(output)?.status
+        if (isRecord(statuses)) {
+          for (const [id, status] of Object.entries(statuses)) this.updateChild(id, status, state)
+        }
+        break
+      }
+      case 'list_agents': {
+        const agents = parseArgsJson(output)?.agents
+        if (Array.isArray(agents)) {
+          for (const agent of agents) {
+            if (isRecord(agent) && agent.agent_name !== '/root') this.updateChild(agent.agent_name, agent.agent_status, state)
+          }
+        }
+        break
+      }
+      case 'close_agent':
+        if (parseArgsJson(output)?.previous_status !== undefined) this.updateChild(call.target, 'shutdown', state)
+        break
+      case 'followup_task':
+        if (!output.trim() && call.target) {
+          const child = call.target.startsWith('/') ? call.target : `/root/${call.target}`
+          this.updateChild(child, 'running', state)
+        }
+        break
+    }
+  }
+
+  private childParent(id: string): string {
+    const path = id.slice(0, id.lastIndexOf('/'))
+    return path.startsWith('/root/') ? path : ORCHESTRATOR_NAME
+  }
+
+  private updateChild(id: unknown, status: unknown, state: CodexRolloutState, task?: unknown): void {
+    if (typeof id !== 'string' || !id) return
+    const kind = typeof status === 'string' ? status : isRecord(status) ? Object.keys(status)[0] : undefined
+    const parent = this.childParent(id)
+    if (kind === 'running' || kind === 'pending_init') {
+      if (state.liveChildren.has(id)) return
+      state.liveChildren.add(id)
+      emitSubagentSpawn(this.delegate, parent, id, typeof task === 'string' ? task.slice(0, PREVIEW_MAX) : id)
+      return
+    }
+    if (!kind || !['completed', 'errored', 'shutdown', 'not_found', 'interrupted'].includes(kind)) return
+    if (!state.liveChildren.delete(id)) return
+    const summary = isRecord(status) && typeof status[kind] === 'string' ? status[kind] : kind
+    this.delegate.emit({ time: this.delegate.elapsed(), type: 'subagent_return',
+      payload: { parent, child: id, summary: summary.slice(0, RESULT_MAX) } })
+    this.delegate.emit({ time: this.delegate.elapsed(), type: 'agent_complete', payload: { name: id } })
+    if (state.turnEnded && state.liveChildren.size === 0) this.complete(state)
   }
 
   /** Codex reports authoritative token usage per turn. Prefer it over our
@@ -614,6 +831,7 @@ export class CodexRolloutParser {
     state: CodexRolloutState,
     opts: { authoritative?: boolean } = {},
   ): void {
+    if (state.completed) return
     const bd = state.contextBreakdown
     const estimated = bd.systemPrompt + bd.userMessages + bd.toolResults + bd.reasoning + bd.subagentResults
     // Prefer the authoritative total from event_msg.token_count when available.
