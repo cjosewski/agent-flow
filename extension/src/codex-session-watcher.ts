@@ -15,7 +15,7 @@ import * as path from 'path'
 import * as os from 'os'
 import { AgentEvent, SessionInfo } from './protocol'
 import {
-  ACTIVE_SESSION_AGE_S, INACTIVITY_TIMEOUT_MS,
+  ACTIVE_SESSION_AGE_S, INACTIVITY_TIMEOUT_MS, ORCHESTRATOR_NAME,
   POLL_FALLBACK_MS, SCAN_INTERVAL_MS, SESSION_ID_DISPLAY,
 } from './constants'
 import { createLogger } from './logger'
@@ -26,6 +26,16 @@ import type { AgentSessionWatcher, SessionLifecycleEvent } from './session-runti
 import { TypedEventEmitter } from './typed-event-emitter'
 
 const log = createLogger('CodexSessionWatcher')
+
+/** The parser closes the orchestrator at every turn end. The session goes on
+ *  (the next turn resumes it), so until the tab has ended show the turn end
+ *  as idle, as Claude's runtime does with its per-turn Stop. Shown as
+ *  complete, the panel fades the agent out and finishes its children. */
+function turnEndAsIdle(event: AgentEvent, sessionEnded: boolean): AgentEvent {
+  if (sessionEnded || event.type !== 'agent_complete' || !event.payload?.sessionEnd) return event
+  if (event.payload.name !== ORCHESTRATOR_NAME) return event
+  return { ...event, type: 'agent_idle', payload: { name: ORCHESTRATOR_NAME } }
+}
 
 /** Number of past YYYY/MM/DD directories to scan during discovery.
  *  3 covers sessions near midnight + timezone-drift. */
@@ -256,7 +266,7 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
       // tailer. Replaying must never advance its offsets, call maps or timers.
       const state = createCodexRolloutState()
       const parser = new CodexRolloutParser({
-        emit: event => emit({ ...event, sessionId: id }),
+        emit: event => emit(turnEndAsIdle({ ...event, sessionId: id }, session.ended)),
         elapsed: () => Math.max(0, (session.lastActivityTime - session.sessionStartTime) / 1000),
       }, session.sessionStartTime)
       try {
@@ -470,7 +480,7 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     // Build the parser once per session so the delegate closures capture the
     // right session reference and re-emission is stateless on this side.
     const parser = new CodexRolloutParser({
-      emit: (event) => this._onEvent.fire({ ...event, sessionId }),
+      emit: (event) => this._onEvent.fire(turnEndAsIdle({ ...event, sessionId }, session.ended)),
       elapsed: () => {
         const s = this.sessions.get(sessionId)
         return s ? (Date.now() - s.sessionStartTime) / 1000 : 0

@@ -365,7 +365,15 @@ export class CodexRolloutParser {
   complete(state: CodexRolloutState): void {
     if (state.completed) return
     state.completed = true
-    if (state.turnEnded) state.pendingToolCalls.clear()
+    if (state.turnEnded) {
+      // An aborted turn leaves calls with no output. Close them here: the
+      // watcher shows a finished turn as idle, which closes nothing itself.
+      for (const [toolUseId, call] of state.pendingToolCalls) {
+        this.delegate.emit({ time: this.delegate.elapsed(), type: 'tool_call_end',
+          payload: { agent: ORCHESTRATOR_NAME, tool: call.name, toolUseId, result: 'Interrupted', tokenCost: 0 } })
+      }
+      state.pendingToolCalls.clear()
+    }
     this.delegate.emit({ time: this.delegate.elapsed(), type: 'agent_complete',
       payload: { name: ORCHESTRATOR_NAME, sessionEnd: true } })
     this.delegate.setActive?.(false)

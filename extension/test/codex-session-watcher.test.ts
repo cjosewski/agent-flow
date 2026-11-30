@@ -142,7 +142,7 @@ it('replays a late panel, preserves a partial live call, and keeps the same Code
   const changed = new EventEmitter()
   watcher.onEvent(e => changed.emit(e.type))
   const waitFor = (type: string) => once(changed, type, { signal: AbortSignal.timeout(5000) })
-  const turnDone = waitFor('agent_complete')
+  const turnDone = waitFor('agent_idle')
   fs.appendFileSync(name(id), Buffer.concat([bytes.subarray(split), Buffer.from(event('task_complete', { turn_id: 'one' }))]))
   await turnDone
   assert.deepEqual(events.filter(e => e.type === 'tool_call_end').map(e => e.payload.result), ['résumé'])
@@ -150,7 +150,12 @@ it('replays a late panel, preserves a partial live call, and keeps the same Code
   assert.ok(watcher.isSessionActive(id))
   const closedReplay: AgentEvent[] = []
   watcher.replaySessionStart([id], e => closedReplay.push(e))
-  assert.equal(closedReplay.at(-1)?.type, 'agent_complete')
+  // Between turns the orchestrator is idle, live and on replay: shown as
+  // complete, the panel faded it out while the session went on.
+  assert.equal(closedReplay.at(-1)?.type, 'agent_idle')
+  const mainCompletes = (list: AgentEvent[]) => list.filter(e => e.type === 'agent_complete' && e.payload.name === 'orchestrator')
+  assert.deepEqual(mainCompletes(closedReplay), [])
+  assert.deepEqual(mainCompletes(events), [])
 
   const resumed = waitFor('agent_spawn')
   fs.appendFileSync(name(id), event('task_started', { turn_id: 'two' }) + event('turn_aborted', { turn_id: 'one' }))
@@ -182,7 +187,7 @@ it('announces a multi-turn rollout once and keeps it open through a live turn', 
   // A live turn while the tab is open is not a new session either.
   const events = new EventEmitter()
   watcher.onEvent(e => events.emit(e.type))
-  const turnDone = once(events, 'agent_complete', { signal: AbortSignal.timeout(10_000) })
+  const turnDone = once(events, 'agent_idle', { signal: AbortSignal.timeout(10_000) })
   fs.appendFileSync(file, turn(4))
   await turnDone
   assert.deepEqual(lifecycle, ['started'])

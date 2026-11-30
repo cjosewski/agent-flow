@@ -339,6 +339,24 @@ describe('CodexRolloutParser', () => {
     assert.ok(state.pendingToolCalls.has('orphan-1'))
   })
 
+  it('closes calls an aborted turn left open', () => {
+    // A finished turn is shown as idle, which closes no tool calls, so the
+    // parser must end the ones that will never get output.
+    const events: AgentEvent[] = []
+    const parser = new CodexRolloutParser({ emit: (e) => events.push(e), elapsed: () => 0 })
+    const state = createCodexRolloutState()
+    parser.processLine(JSON.stringify({ type: 'session_meta', payload: { id: 's1', cwd: '/tmp/x' } }), state)
+    parser.processLine(JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } }), state)
+    parser.processLine(JSON.stringify({
+      type: 'response_item',
+      payload: { type: 'function_call', name: 'exec_command', arguments: '{"cmd":"sleep 60"}', call_id: 'cut-1' },
+    }), state)
+    parser.processLine(JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted', turn_id: 't1' } }), state)
+    const ends = events.filter(e => e.type === 'tool_call_end')
+    assert.deepEqual(ends.map(e => [e.payload.toolUseId, e.payload.result]), [['cut-1', 'Interrupted']])
+    assert.equal(state.pendingToolCalls.size, 0)
+  })
+
   it('resets breakdown deterministically across an oversized compaction', () => {
     // Stress the compaction path with a large replacement_history to make
     // sure the per-entry loop doesn't overflow estimation buckets and that
